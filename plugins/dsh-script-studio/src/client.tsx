@@ -99,6 +99,7 @@ function StudioDrawer({ open, close }: { open: boolean; close: (restoreFocus: bo
   const drawer = useRef<HTMLElement>(null)
   const closeButton = useRef<HTMLButtonElement>(null)
   const readRetryButton = useRef<HTMLButtonElement>(null)
+  const focusRetry = useRef(false)
   const titleId = useId()
   const descriptionId = useId()
   const firstEpisodeHintId = useId()
@@ -162,6 +163,10 @@ function StudioDrawer({ open, close }: { open: boolean; close: (restoreFocus: bo
     void refresh()
   }, [open, refresh])
   useLayoutEffect(() => { if (open) closeButton.current?.focus({ preventScroll: true }) }, [open])
+  useLayoutEffect(() => {
+    if (readError && open && focusRetry.current) readRetryButton.current?.focus({ preventScroll: true })
+    focusRetry.current = false
+  }, [open, readError])
 
   const hierarchy = studio?.hierarchy
   const isPending = write.kind === 'pending'
@@ -175,6 +180,7 @@ function StudioDrawer({ open, close }: { open: boolean; close: (restoreFocus: bo
     event.preventDefault()
     if (writing.current || readController.current || readError || !studio?.canCreate || !hierarchy) return
     const nextSeason = hierarchy.seasons.length + 1
+    const form = event.currentTarget
     const command = retryCommand.current ?? seasonCommand(hierarchy, seasonTitle.trim() || t.season(nextSeason), episodeTitle.trim() || t.firstEpisode)
     retryCommand.current = command
     const wasRetry = write.kind === 'uncertain'
@@ -191,12 +197,20 @@ function StudioDrawer({ open, close }: { open: boolean; close: (restoreFocus: bo
       confirm(result.season)
     } catch (cause) {
       if (!mounted.current) return
-      if (cause instanceof StudioRequestError && cause.code !== 'incompatible') {
-        retryCommand.current = null
-        refreshAfterWrite = cause.code === 'revision-conflict' || cause.code === 'invalid-state' || cause.code === 'forbidden'
-        setWrite({ kind: 'error', message: cause.code === 'revision-conflict' ? t.addConflict : t.addError })
-      } else {
+      if (!(cause instanceof StudioRequestError)) {
         setWrite({ kind: 'uncertain' })
+      } else {
+        retryCommand.current = null
+        if (cause.code === 'incompatible') {
+          focusRetry.current = form.contains(document.activeElement)
+          verifiedAt.current = -Infinity
+          setStudio(null)
+          setWrite({ kind: 'idle' })
+          setReadError(t.versionError)
+        } else {
+          refreshAfterWrite = ['revision-conflict', 'invalid-state', 'forbidden'].includes(cause.code)
+          setWrite({ kind: 'error', message: cause.code === 'revision-conflict' ? t.addConflict : t.addError })
+        }
       }
     } finally {
       writing.current = false

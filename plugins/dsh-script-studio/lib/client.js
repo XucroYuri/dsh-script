@@ -520,6 +520,7 @@ function StudioDrawer({ open, close }) {
   const drawer = (0, import_react.useRef)(null);
   const closeButton = (0, import_react.useRef)(null);
   const readRetryButton = (0, import_react.useRef)(null);
+  const focusRetry = (0, import_react.useRef)(false);
   const titleId = (0, import_react.useId)();
   const descriptionId = (0, import_react.useId)();
   const firstEpisodeHintId = (0, import_react.useId)();
@@ -583,6 +584,10 @@ function StudioDrawer({ open, close }) {
   (0, import_react.useLayoutEffect)(() => {
     if (open) closeButton.current?.focus({ preventScroll: true });
   }, [open]);
+  (0, import_react.useLayoutEffect)(() => {
+    if (readError && open && focusRetry.current) readRetryButton.current?.focus({ preventScroll: true });
+    focusRetry.current = false;
+  }, [open, readError]);
   const hierarchy = studio?.hierarchy;
   const isPending = write.kind === "pending";
   const isUncertain = write.kind === "uncertain";
@@ -595,6 +600,7 @@ function StudioDrawer({ open, close }) {
     event.preventDefault();
     if (writing.current || readController.current || readError || !studio?.canCreate || !hierarchy) return;
     const nextSeason2 = hierarchy.seasons.length + 1;
+    const form = event.currentTarget;
     const command = retryCommand.current ?? seasonCommand(hierarchy, seasonTitle.trim() || zhCN.season(nextSeason2), episodeTitle.trim() || zhCN.firstEpisode);
     retryCommand.current = command;
     const wasRetry = write.kind === "uncertain";
@@ -611,12 +617,20 @@ function StudioDrawer({ open, close }) {
       confirm(result.season);
     } catch (cause) {
       if (!mounted.current) return;
-      if (cause instanceof StudioRequestError && cause.code !== "incompatible") {
-        retryCommand.current = null;
-        refreshAfterWrite = cause.code === "revision-conflict" || cause.code === "invalid-state" || cause.code === "forbidden";
-        setWrite({ kind: "error", message: cause.code === "revision-conflict" ? zhCN.addConflict : zhCN.addError });
-      } else {
+      if (!(cause instanceof StudioRequestError)) {
         setWrite({ kind: "uncertain" });
+      } else {
+        retryCommand.current = null;
+        if (cause.code === "incompatible") {
+          focusRetry.current = form.contains(document.activeElement);
+          verifiedAt.current = -Infinity;
+          setStudio(null);
+          setWrite({ kind: "idle" });
+          setReadError(zhCN.versionError);
+        } else {
+          refreshAfterWrite = ["revision-conflict", "invalid-state", "forbidden"].includes(cause.code);
+          setWrite({ kind: "error", message: cause.code === "revision-conflict" ? zhCN.addConflict : zhCN.addError });
+        }
       }
     } finally {
       writing.current = false;

@@ -33,7 +33,7 @@ dsh plugin --profile web remove @script-studio/dsh-adapter
 
 1. 确认 `main` 的目标提交通过 `CI`，工作树干净，并从该提交创建与适配器版本完全匹配的标签。例如 `0.1.1-preview.1` 对应 `script-studio-v0.1.1-preview.1`。
 2. 推送标签后查看 `Script Studio Preview` 工作流。它从干净提交打包一次，Linux、Windows、macOS 下载并验证同一 tarball，在隔离 Harness profile 中执行安装、组合、移除、复装。成功后 GitHub 为该 tarball 生成 provenance 并发布 prerelease。
-3. 从 GitHub Release 下载附件。对照 `SHA256SUMS` 复算 SHA-256，并使用支持 attestations 的 GitHub CLI 核验来源。运行安装门禁复验已下载的附件。
+3. 工作流从已发布的 GitHub Release 回下载三个附件，校验清单、SHA-256 和绑定该标签及提交的 provenance，并用下载的 `.tgz` 在隔离的 Harness rc.7 profile 中复装。同标签重跑会复验已有 prerelease。发布类型、提交、SHA-256 或任一附件不一致时，工作流报错并保留原发布。
 
 下面使用已通过 `CI` 的 `origin/main` 提交发布预览。
 
@@ -50,15 +50,18 @@ gh run list --workflow script-studio-preview.yml --commit "$commit"
 
 ```bash
 tag=script-studio-v0.1.1-preview.1
+commit=$(git rev-parse "refs/tags/$tag^{commit}")
 artifact=script-studio-dsh-adapter-0.1.1-preview.1.tgz
-gh release view "$tag" --json isPrerelease,assets
+gh release view "$tag" --json isDraft,isPrerelease,assets
 gh release download "$tag" --pattern "$artifact" --pattern SHA256SUMS --pattern release-manifest.json --dir dist/preview-download
-gh attestation verify "dist/preview-download/$artifact" --repo XucroYuri/dsh-script --signer-workflow XucroYuri/dsh-script/.github/workflows/script-studio-preview.yml
 node plugins/dsh-script-studio/scripts/preview-package.mjs verify dist/preview-download
+gh attestation verify "dist/preview-download/$artifact" --repo XucroYuri/dsh-script \
+  --source-digest "$commit" --source-ref "refs/tags/$tag" \
+  --signer-workflow XucroYuri/dsh-script/.github/workflows/script-studio-preview.yml
 SCRIPT_STUDIO_INSTALL_SPEC="$PWD/dist/preview-download/$artifact" pnpm test:stage2:package-install
 ```
 
-最后两条命令从发布标签对应的仓库 checkout 运行。`verify` 同时校验包版本、提交、文件名、大小及 SHA-256。也可以在下载目录运行 `sha256sum -c SHA256SUMS`（Linux）、`shasum -a 256 -c SHA256SUMS`（macOS）或用 `Get-FileHash -Algorithm SHA256`（PowerShell）对照 `SHA256SUMS`。本地安装 smoke 测试自动使用临时 profile，也可用 `SCRIPT_STUDIO_DSH_BIN` 指向兼容的 `@deepseek-ai/dsh/lib/bin.js`。
+从发布标签对应的仓库 checkout 运行以上命令。`verify` 同时校验包版本、提交、文件名、大小及 SHA-256。也可以在下载目录运行 `sha256sum -c SHA256SUMS`（Linux）、`shasum -a 256 -c SHA256SUMS`（macOS）或用 `Get-FileHash -Algorithm SHA256`（PowerShell）对照 `SHA256SUMS`。本地安装 smoke 测试自动使用临时 profile，也可用 `SCRIPT_STUDIO_DSH_BIN` 指向兼容的 `@deepseek-ai/dsh/lib/bin.js`。
 
 ## Codex Plugin 分发目标
 

@@ -21,7 +21,7 @@ jobs:
     name: Attest and publish the verified local preview
     needs: gate
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     permissions:
       actions: read
       contents: write
@@ -42,22 +42,70 @@ jobs:
       - run: node plugins/dsh-script-studio/scripts/preview-package.mjs verify dist/script-studio
         env:
           SCRIPT_STUDIO_EXPECTED_SHA256: ${{ needs.gate.outputs.sha256 }}
+      - name: Check for an existing GitHub Release
+        id: release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          create=$(gh api graphql -F query=@- \
+            -f owner="${GITHUB_REPOSITORY%%/*}" -f repo="${GITHUB_REPOSITORY#*/}" -f tag="$GITHUB_REF_NAME" \
+            --jq '.data.repository.release == null' <<'GRAPHQL'
+          query($owner: String!, $repo: String!, $tag: String!) {
+            repository(owner: $owner, name: $repo) { release(tagName: $tag) { isDraft } }
+          }
+          GRAPHQL
+          )
+          printf 'create=%s\n' "$create" >> "$GITHUB_OUTPUT"
       - name: Attest the tested tarball
+        if: steps.release.outputs.create == 'true'
         uses: actions/attest-build-provenance@v4
         with:
           subject-path: dist/script-studio/${{ needs.gate.outputs.tarball }}
-      - name: Publish GitHub prerelease
+      - name: Publish or reuse the GitHub prerelease
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           PREVIEW_TARBALL: ${{ needs.gate.outputs.tarball }}
+          CREATE_RELEASE: ${{ steps.release.outputs.create }}
         run: |
           remote_commit=$(git ls-remote --exit-code origin "$GITHUB_REF" "$GITHUB_REF^{}" | awk '$2 ~ /\^\{\}$/ { peeled = $1; next } { tag = $1 } END { print (peeled ? peeled : tag) }')
           test "$remote_commit" = "$(git rev-parse HEAD)"
-          gh release create "$GITHUB_REF_NAME" \
-            "dist/script-studio/$PREVIEW_TARBALL" \
-            dist/script-studio/SHA256SUMS \
-            dist/script-studio/release-manifest.json \
-            --verify-tag --prerelease --latest=false \
-            --title "Script Studio $GITHUB_REF_NAME · 本地示例" \
-            --notes "本地示例 · 开发预览。使用 DeepSeek Harness 0.1.0-rc.7、Node.js 24 和 web profile。可浏览预置项目并创建季和首集。示例数据仅保存在内存中，重启 Harness 后重置。支持的云端服务与团队协作仍在开发。[安装、校验和与来源验证](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/plugin-installation.md)"
+          if [[ "$CREATE_RELEASE" == true ]]; then
+            gh release create "$GITHUB_REF_NAME" \
+              "dist/script-studio/$PREVIEW_TARBALL" \
+              dist/script-studio/SHA256SUMS \
+              dist/script-studio/release-manifest.json \
+              --verify-tag --prerelease --latest=false \
+              --title "Script Studio $GITHUB_REF_NAME · 本地示例" \
+              --notes "本地示例 · 开发预览。使用 DeepSeek Harness 0.1.0-rc.7、Node.js 24 和 web profile。可浏览预置项目并创建季和首集。示例数据仅保存在内存中，重启 Harness 后重置。支持的云端服务与团队协作仍在开发。[安装、校验和与来源验证](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/plugin-installation.md)"
+          fi
+      - name: Download and verify the published attachments
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREVIEW_TARBALL: ${{ needs.gate.outputs.tarball }}
+          SCRIPT_STUDIO_EXPECTED_SHA256: ${{ needs.gate.outputs.sha256 }}
+          DOWNLOAD_DIR: ${{ runner.temp }}/script-studio-release
+        run: |
+          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease,tagName,assets |
+            jq -e --arg tag "$GITHUB_REF_NAME" --arg tarball "$PREVIEW_TARBALL" '
+              (.tagName == $tag and .isPrerelease == true and .isDraft == false)
+              and ([.assets[].name] | sort) == ([$tarball, "SHA256SUMS", "release-manifest.json"] | sort)
+            ' > /dev/null || { echo 'Expected a published prerelease with exactly the three preview attachments.' >&2; exit 1; }
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --dir "$DOWNLOAD_DIR" \
+            --pattern "$PREVIEW_TARBALL" --pattern SHA256SUMS --pattern release-manifest.json
+          node plugins/dsh-script-studio/scripts/preview-package.mjs verify "$DOWNLOAD_DIR"
+          for asset in "$PREVIEW_TARBALL" SHA256SUMS release-manifest.json; do
+            cmp -- "dist/script-studio/$asset" "$DOWNLOAD_DIR/$asset"
+          done
+          gh attestation verify "$DOWNLOAD_DIR/$PREVIEW_TARBALL" --repo "$GITHUB_REPOSITORY" \
+            --source-digest "$GITHUB_SHA" --source-ref "$GITHUB_REF" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/script-studio-preview.yml"
+      - name: Reinstall the published tarball with Harness rc.7
+        env:
+          SCRIPT_STUDIO_INSTALL_SPEC: ${{ runner.temp }}/script-studio-release/${{ needs.gate.outputs.tarball }}
+          SCRIPT_STUDIO_TEST_TMP: ${{ runner.temp }}/script-studio-profiles
+        run: |
+          npm install --global --before=2026-08-18T00:00:00Z @deepseek-ai/dsh@0.1.0-rc.7
+          pnpm test:stage2:package-install

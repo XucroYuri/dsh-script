@@ -190,7 +190,7 @@ async function measure(page) {
   })
   assert(report.finalOpen, JSON.stringify(report))
   assert(hierarchyReady > 0)
-  assert(report.p95Ms < 50, `Long list frame budget exceeded: ${JSON.stringify(report)}`)
+  assert(report.p95Ms < 50 && report.missedVsync <= report.samples / 3, `Long list frame budget exceeded: ${JSON.stringify(report)}`)
   return report
 }
 

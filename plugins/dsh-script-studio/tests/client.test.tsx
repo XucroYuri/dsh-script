@@ -236,6 +236,26 @@ describe('DSH local example drawer', () => {
     expect(form()).not.toBeNull()
   })
 
+  it.each(['2.0.0', '3.1.4', ''])('stops writing when a create response carries contract %s', async version => {
+    await click(t.entry)
+    await enterTitle('待核对的季')
+    reply = async request => ({ ...await fixture.api.handle(request), contractVersion: version as '1.0.0' })
+    const origin = version === '' ? button('宿主输入') : button(t.add(2))
+    origin.focus()
+    await click(t.add(2))
+    expect(document.activeElement).toBe(version === '' ? origin : button(t.retry))
+    expect(dialog().textContent).toContain(t.versionError)
+    expect(form()).toBeNull()
+    expect(dialog().textContent).not.toContain(t.retryAdd)
+    await click(t.retry)
+    expect(writes()).toHaveLength(1)
+    reply = request => fixture.api.handle(request)
+    await click(t.retry)
+    expect(field('seasonTitle').value).toBe('待核对的季')
+    expect(button(t.add(3))).toBeTruthy()
+    expect(writes()).toHaveLength(1)
+  })
+
   it('ignores a mismatched major and unregisters both slots', async () => {
     reply = async request => ({ ...await fixture.api.handle(request), contractVersion: '2.0.0' as '1.0.0' })
     await click(t.entry)

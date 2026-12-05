@@ -80,6 +80,11 @@ jobs:
           - ubuntu-latest
           - windows-latest
           - macos-latest
+        include:
+          - os: ubuntu-latest
+            browser: firefox
+          - os: macos-latest
+            browser: webkit
     steps:
       - uses: actions/checkout@v7
       - uses: pnpm/setup@v2
@@ -105,4 +110,13 @@ jobs:
       - name: Install, remove and reinstall the exact Script Studio preview
         run: pnpm test:stage2:package-install
         env:
+          SCRIPT_STUDIO_INSTALL_SPEC: ${{ github.workspace }}/dist/script-studio/${{ needs.quality.outputs.tarball }}
+      - name: Install the platform browser
+        if: matrix.browser != ''
+        run: pnpm --filter @script-studio/dsh-adapter exec playwright install --with-deps ${{ matrix.browser }}
+      - name: Exercise the installed preview in its platform browser
+        if: matrix.browser != ''
+        run: pnpm --filter @script-studio/dsh-adapter test:browser
+        env:
+          SCRIPT_STUDIO_BROWSER: ${{ matrix.browser }}
           SCRIPT_STUDIO_INSTALL_SPEC: ${{ github.workspace }}/dist/script-studio/${{ needs.quality.outputs.tarball }}
