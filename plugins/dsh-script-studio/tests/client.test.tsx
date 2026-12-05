@@ -190,6 +190,42 @@ describe('DSH local example drawer', () => {
     expect(form()).toBeNull()
   })
 
+  it.each(['网络中断', '回执缺失'])('keeps an uncertain action stable when a deferred read was scheduled (%s)', async failure => {
+    vi.useFakeTimers()
+    try {
+      await click(t.entry)
+      await click(t.close)
+      await click(t.entry)
+      reply = async request => {
+        const result = await fixture.api.handle(request)
+        if (request.invocation.operation === 'create-season') throw new Error(failure)
+        return result
+      }
+      await click(t.add(2))
+      await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
+      expect(writes()).toHaveLength(1)
+      expect(button(t.retryAdd)).toBeTruthy()
+      expect(calls.filter(request => request.invocation.operation === 'get-project-hierarchy')).toHaveLength(1)
+    } finally { vi.useRealTimers() }
+  })
+
+  it.each(['forbidden', 'not-found'] as const)('removes old content when a reopened read returns %s', async code => {
+    vi.useFakeTimers()
+    try {
+      await click(t.entry)
+      await enterTitle('下次继续')
+      await click(t.close)
+      reply = async request => ({ contractVersion: '1.0.0', requestId: request.invocation.requestId, ok: false, error: { code, message: 'detail', requestId: request.invocation.requestId } })
+      await click(t.entry)
+      await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
+      expect(form()).toBeNull()
+      expect(dialog().textContent).not.toContain('潮汐尽头')
+      reply = request => fixture.api.handle(request)
+      await click(t.retry)
+      expect(field('seasonTitle').value).toBe('下次继续')
+    } finally { vi.useRealTimers() }
+  })
+
   it('shows an actionable error and retries a failed read without exposing internals', async () => {
     reply = async () => { throw new Error('private server detail') }
     await click(t.entry)

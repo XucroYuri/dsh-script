@@ -6,16 +6,22 @@ DeepSeek Harness 本地开发预览使用独立的 GitHub prerelease 渠道。�
 
 ## 安装 DSH 本地示例
 
-从标有「本地示例」的 `script-studio-v*-preview.*` prerelease 下载 `script-studio-dsh-adapter-*.tgz`、`SHA256SUMS` 和 `release-manifest.json`。`v*` 标签对应历史 Novel Studio Bundle。[GitHub Releases](https://github.com/XucroYuri/dsh-script/releases)
+已在使用 DeepSeek Harness `0.1.0-rc.7`、Node.js 24 和 pnpm 时，运行下面的命令安装，然后重新打开该宿主的 Web 界面。
 
-预览需要 Node.js 24、pnpm 和 DeepSeek Harness `0.1.0-rc.7`。如果需要为预览安装该 Harness 版本，使用以下命令固定在 rc.7 发布时兼容的依赖范围。rc.7 的上游安装命令会将路径传给 Windows 命令解释器，在 Windows 上请使用路径中没有空格的下载目录。
+```sh
+dsh plugin --profile web add https://github.com/XucroYuri/dsh-script/releases/download/script-studio-v0.1.1-preview.1/script-studio-dsh-adapter-0.1.1-preview.1.tgz
+```
+
+使用其他 Harness 版本时，可以在单独目录安装 rc.7 并为示例指定独立的 `DSH_HOME`。以下示例适用于 Bash。PowerShell 可用 `$env:DSH_HOME = Join-Path $PWD 'preview-home'` 指定同一目录。
 
 ```bash
-npm install --global --before=2026-08-18T00:00:00Z @deepseek-ai/dsh@0.1.0-rc.7
-dsh --version
-dsh plugin --profile web add ./script-studio-dsh-adapter-0.1.1-preview.1.tgz
-dsh web
+npm install --prefix ./preview-tools --before=2026-08-18T00:00:00Z @deepseek-ai/dsh@0.1.0-rc.7
+export DSH_HOME="$PWD/preview-home"
+node ./preview-tools/node_modules/@deepseek-ai/dsh/lib/bin.js plugin --profile web add https://github.com/XucroYuri/dsh-script/releases/download/script-studio-v0.1.1-preview.1/script-studio-dsh-adapter-0.1.1-preview.1.tgz
+node ./preview-tools/node_modules/@deepseek-ai/dsh/lib/bin.js --profile web
 ```
+
+发布页附有精确 tarball、`SHA256SUMS` 和 `release-manifest.json`，可按下节复核。`v*` 标签对应历史 Novel Studio Bundle。[GitHub Releases](https://github.com/XucroYuri/dsh-script/releases)
 
 从网页侧边栏打开「剧本工作室」即可浏览预置项目、创建一季及首集。所有示例数据保存在内存中，重启 Harness 后重置。云端存储、生产登录和团队协作处于开发阶段。移除预览的命令如下。
 
