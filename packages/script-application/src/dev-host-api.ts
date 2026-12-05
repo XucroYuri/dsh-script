@@ -17,7 +17,12 @@ import {
 
 interface CompletedRequest {
   requestHash: RequestHash
+  command: string
   result: Extract<HostSuccessResult, { operation: 'create-season' }>
+}
+
+function scopeKey(...parts: string[]): string {
+  return JSON.stringify(parts)
 }
 
 export class DevHostApi implements ScriptStudioHostApiPort {
@@ -29,9 +34,9 @@ export class DevHostApi implements ScriptStudioHostApiPort {
   constructor(input: { hierarchies: readonly ProjectHierarchy[]; members: readonly TeamMember[] }) {
     for (const hierarchy of input.hierarchies) {
       assertProjectHierarchy(hierarchy)
-      this.hierarchies.set(`${hierarchy.team.id}:${hierarchy.project.id}`, structuredClone(hierarchy))
+      this.hierarchies.set(scopeKey(hierarchy.team.id, hierarchy.project.id), structuredClone(hierarchy))
     }
-    for (const member of input.members) this.members.set(`${member.teamId}:${member.memberId}`, structuredClone(member))
+    for (const member of input.members) this.members.set(scopeKey(member.teamId, member.memberId), structuredClone(member))
   }
 
   async handle(request: HostRequestEnvelope): Promise<HostResponseEnvelope> {
@@ -59,12 +64,11 @@ export class DevHostApi implements ScriptStudioHostApiPort {
       return { operation: 'capabilities', capabilities: STAGE_2_CAPABILITIES, host: request.host }
     }
 
-    const member = this.members.get(`${invocation.actor.teamId}:${invocation.actor.memberId}`)
+    const member = this.members.get(scopeKey(invocation.actor.teamId, invocation.actor.memberId))
     if (!member || member.status !== 'active' || member.role !== invocation.actor.role) {
       throw new DomainError('forbidden', 'Host actor is not an active Team member.', { permissionReason: 'not-a-member' })
     }
-    const key = `${invocation.actor.teamId}:${invocation.payload.projectId}`
-    const hierarchy = this.hierarchies.get(key)
+    const hierarchy = this.hierarchies.get(scopeKey(invocation.actor.teamId, invocation.payload.projectId))
     if (!hierarchy) throw new DomainError('not-found', 'Project hierarchy was not found.')
 
     if (invocation.operation === 'get-project-hierarchy') {
@@ -85,24 +89,30 @@ export class DevHostApi implements ScriptStudioHostApiPort {
     hierarchy: ProjectHierarchy,
     payload: Extract<HostRequestEnvelope['invocation'], { operation: 'create-season' }>['payload'],
   ): Extract<HostSuccessResult, { operation: 'create-season' }> {
-    const scope = `${hierarchy.team.id}:${hierarchy.project.id}:create-season:${payload.idempotencyKey}`
+    const scope = scopeKey(hierarchy.team.id, hierarchy.project.id, 'create-season', payload.idempotencyKey)
+    const command = {
+      seasonId: payload.seasonId,
+      title: payload.title.trim(),
+      firstEpisodeId: payload.firstEpisodeId,
+      firstEpisodeTitle: payload.firstEpisodeTitle.trim(),
+      expectedProjectRevision: payload.expectedProjectRevision,
+    }
+    const canonicalCommand = JSON.stringify(command)
     const replay = this.completed.get(scope)
     if (replay) {
-      if (replay.requestHash !== payload.requestHash) throw new DomainError('revision-conflict', 'Idempotency key was already used with another request.')
+      if (replay.requestHash !== payload.requestHash || replay.command !== canonicalCommand) {
+        throw new DomainError('revision-conflict', 'Idempotency key was already used with another request.')
+      }
       return structuredClone(replay.result)
     }
     if (this.inProgress.has(scope)) throw new DomainError('invalid-state', 'Create Season is already in progress.')
     this.inProgress.add(scope)
     try {
       const created = createSeason({
+        ...command,
         project: hierarchy.project,
         existingSeasons: hierarchy.seasons,
         existingEpisodes: hierarchy.episodes,
-        seasonId: payload.seasonId,
-        title: payload.title,
-        firstEpisodeId: payload.firstEpisodeId,
-        firstEpisodeTitle: payload.firstEpisodeTitle,
-        expectedProjectRevision: payload.expectedProjectRevision,
       })
       const updated: ProjectHierarchy = {
         ...hierarchy,
@@ -111,10 +121,11 @@ export class DevHostApi implements ScriptStudioHostApiPort {
         episodes: [...hierarchy.episodes, created.episode],
       }
       assertProjectHierarchy(updated)
-      this.hierarchies.set(`${hierarchy.team.id}:${hierarchy.project.id}`, updated)
       const result = { operation: 'create-season' as const, season: created.season, episode: created.episode, projectRevision: created.project.revision }
-      this.completed.set(scope, { requestHash: payload.requestHash, result: structuredClone(result) })
-      return result
+      const response = structuredClone(result)
+      this.hierarchies.set(scopeKey(hierarchy.team.id, hierarchy.project.id), updated)
+      this.completed.set(scope, { requestHash: payload.requestHash, command: canonicalCommand, result })
+      return response
     } finally {
       this.inProgress.delete(scope)
     }

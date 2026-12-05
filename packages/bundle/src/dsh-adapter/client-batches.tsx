@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { AutomationMode, Chapter, ChapterBatchItem, ChapterGenerationBatch, ProjectFoundationWorkspace, RelationshipMode } from '../domain/model.js'
+import { acquireAction, pollAfter } from './client-interaction.js'
 import type { NovelClientRequest } from './client-memory.js'
 
 export interface ChapterBatchesPanelProps {
@@ -19,7 +20,7 @@ export interface ChapterBatchesPanelProps {
 type BatchListResponse = ChapterGenerationBatch[] | { items?: ChapterGenerationBatch[]; batches?: ChapterGenerationBatch[] }
 type CreateMode = 'selected' | 'continuous'
 type DraftPlanItem = Pick<ChapterBatchItem, 'id' | 'plannedTitle' | 'writingGoal' | 'openingContinuity' | 'endingHook' | 'targetWords'>
-type PendingCreation = { mode: CreateMode; automationMode: AutomationMode; chapterIds?: string[]; startChapterId?: string; count: number }
+type PendingCreation = { mode: CreateMode; automationMode: AutomationMode; chapterIds?: string[]; startChapterId?: string; count: number; projectRevision: number }
 
 const activeBatchStatuses = new Set<ChapterGenerationBatch['status']>(['planning','queued','running','waiting_approval','pause_requested'])
 
@@ -27,7 +28,7 @@ export function ChapterBatchesPanel({ projectId, projectRevision, chapters, arch
   const orderedChapters = useMemo(() => [...chapters].sort((left, right) => left.chapterNumber - right.chapterNumber), [chapters])
   const [batches, setBatches] = useState<ChapterGenerationBatch[]>([])
   const [selectedBatchId, setSelectedBatchId] = useState<string | null>(null)
-  const [selectedBatch, setSelectedBatch] = useState<ChapterGenerationBatch | null>(null)
+  const selectedBatch = batches.find(batch => batch.id === selectedBatchId) ?? null
   const [creating, setCreating] = useState(false)
   const [mobileDetail, setMobileDetail] = useState(false)
   const [loading, setLoading] = useState(true)
@@ -38,7 +39,6 @@ export function ChapterBatchesPanel({ projectId, projectRevision, chapters, arch
   const [relationshipMode, setRelationshipMode] = useState<RelationshipMode | null>(null)
   const [relationshipModeError, setRelationshipModeError] = useState<string | null>(null)
   const listRequestRef = useRef(0)
-  const detailRequestRef = useRef(0)
   const foundationRequestRef = useRef(0)
   const relationshipModeRequestRef = useRef(0)
 
@@ -76,39 +76,21 @@ export function ChapterBatchesPanel({ projectId, projectRevision, chapters, arch
       setSelectedBatchId(current => current && next.some(batch => batch.id === current) ? current : next[0]?.id ?? null)
       setError(null)
     } catch (cause) { if (requestId === listRequestRef.current) setError(errorMessage(cause)) }
-    finally { if (!quiet && requestId === listRequestRef.current) setLoading(false) }
+    finally { if (requestId === listRequestRef.current) setLoading(false) }
   }, [projectId, request])
 
-  const loadBatch = useCallback(async (batchId: string) => {
-    const requestId = ++detailRequestRef.current
-    try {
-      const next = await request<ChapterGenerationBatch>(`/batches/${encodeURIComponent(batchId)}`)
-      if (requestId !== detailRequestRef.current) return
-      setSelectedBatch(next)
-      setError(null)
-    } catch (cause) { if (requestId === detailRequestRef.current) setError(errorMessage(cause)) }
-  }, [request])
-
-  useEffect(() => { setBatches([]); setSelectedBatch(null); setSelectedBatchId(null); setCreating(false); setMobileDetail(false); setFoundation(null); setFoundationError(null); setRelationshipMode(null); setRelationshipModeError(null); void loadFoundation(); void loadRelationshipMode(); void loadBatches() }, [loadBatches, loadFoundation, loadRelationshipMode, projectId])
-  useEffect(() => { if (selectedBatchId) void loadBatch(selectedBatchId); else setSelectedBatch(null) }, [loadBatch, selectedBatchId])
+  useEffect(() => { setBatches([]); setSelectedBatchId(null); setCreating(false); setMobileDetail(false); setFoundation(null); setFoundationError(null); setRelationshipMode(null); setRelationshipModeError(null); void loadFoundation(); void loadRelationshipMode(); void loadBatches() }, [loadBatches, loadFoundation, loadRelationshipMode, projectId])
+  const hasActive = batches.some(batch => activeBatchStatuses.has(batch.status))
   useEffect(() => {
-    const hasActive = batches.some(batch => activeBatchStatuses.has(batch.status)) || (selectedBatch && activeBatchStatuses.has(selectedBatch.status))
-    if (!hasActive) return
-    const timer = window.setInterval(() => { void loadBatches(true); if (selectedBatchId) void loadBatch(selectedBatchId) }, 900)
-    return () => { window.clearInterval(timer) }
-  }, [batches, loadBatch, loadBatches, selectedBatch, selectedBatchId])
+    if (hasActive) return pollAfter(900, () => loadBatches(true))
+  }, [hasActive, loadBatches])
 
   const chooseBatch = (id: string) => { setSelectedBatchId(id); setCreating(false); if (narrow) setMobileDetail(true) }
   const created = async (batch: ChapterGenerationBatch) => {
-    setCreating(false); setSelectedBatch(batch); setSelectedBatchId(batch.id); setMobileDetail(true)
-    await loadBatches(true); await onProjectChanged?.()
+    setCreating(false); setBatches(current => [batch, ...current.filter(item => item.id !== batch.id)]); setSelectedBatchId(batch.id); setMobileDetail(true)
+    await refreshed()
   }
-  const refreshed = async () => {
-    await loadBatches(true)
-    if (selectedBatchId) await loadBatch(selectedBatchId)
-    await onProjectChanged?.()
-  }
-  const creationFailed = async () => { await loadBatches(true); await onProjectChanged?.() }
+  const refreshed = async () => { await Promise.all([loadBatches(true), onProjectChanged?.()]) }
 
   const foundationApprovedCount = foundation?.stages.filter(stage => stage.status === 'approved').length ?? 0
   if (!archived && orderedChapters.length === 0) return <section className="ns-batches" aria-label="批量章节生成">
@@ -123,17 +105,19 @@ export function ChapterBatchesPanel({ projectId, projectRevision, chapters, arch
       <div><span>作者控制中心</span><h1>批量生成</h1><p>先审阅整批章节计划，再按故事顺序逐章生成。项目内严格串行，其他项目仍可并行。</p></div>
       {!archived && <button type="button" className="ns-batches__primary" onClick={() => { setCreating(true); if (narrow) setMobileDetail(true) }}>新建批次</button>}
     </header>
-    {archived && <div className="ns-batches__archive">此项目已归档。历史批次可查看，但不能继续执行。</div>}
-    {!archived && (foundationLoading || foundationError || !foundation?.readyForChapterGeneration) && <div className="ns-batches__preparation-note" role="status"><span><strong>{foundationError ? '暂时无法确认创作准备状态' : foundationLoading ? '正在读取创作准备' : '创作准备尚未完成'}</strong>{foundationError ? '仍可继续建立批次；完成大纲、人物与时间线后，连续生成会更稳。' : foundationLoading ? '可以先继续建立批次；完成准备后，连续生成会更稳。' : `当前已批准 ${foundationApprovedCount}/${foundation?.stages.length ?? 3} 项；可继续生成，完成准备后会更稳。`}</span>{!foundationLoading && onOpenPreparation && <button type="button" onClick={onOpenPreparation}>完善创作准备</button>}</div>}
-    {error && <div className="ns-batches__error" role="alert"><span>{error}</span><button type="button" onClick={() => { void loadBatches() }}>重试</button></div>}
+    <div className="ns-batches__notices">
+      {archived && <div className="ns-batches__archive">此项目已归档。历史批次可查看，但不能继续执行。</div>}
+      {!archived && (foundationLoading || foundationError || !foundation?.readyForChapterGeneration) && <div className="ns-batches__preparation-note" role="status"><span><strong>{foundationError ? '暂时无法确认创作准备状态' : foundationLoading ? '正在读取创作准备' : '创作准备尚未完成'}</strong>{foundationError ? '仍可继续建立批次；完成大纲、人物与时间线后，连续生成会更稳。' : foundationLoading ? '可以先继续建立批次；完成准备后，连续生成会更稳。' : `当前已批准 ${foundationApprovedCount}/${foundation?.stages.length ?? 3} 项；可继续生成，完成准备后会更稳。`}</span>{!foundationLoading && onOpenPreparation && <button type="button" onClick={onOpenPreparation}>完善创作准备</button>}</div>}
+      {error && <div className="ns-batches__error" role="alert"><span>{error}</span><button type="button" disabled={loading} onClick={() => { void loadBatches() }}>重试</button></div>}
+    </div>
     <div className={`ns-batches__workspace${narrow ? ' ns-batches__workspace--narrow' : ''}`}>
       {(!narrow || !mobileDetail) && <BatchIndex batches={batches} selectedId={selectedBatchId} loading={loading} choose={chooseBatch} />}
       {(!narrow || mobileDetail) && <div className="ns-batches__detail">
         {narrow && <button type="button" className="ns-batches__back" onClick={() => { setMobileDetail(false); setCreating(false) }}>← 返回批次列表</button>}
         {creating
-          ? <CreateBatch projectId={projectId} projectRevision={projectRevision} chapters={orderedChapters} archived={archived} relationshipMode={relationshipMode} relationshipModeError={relationshipModeError} request={request} close={() => { setCreating(false) }} created={created} failed={creationFailed} openRelationships={onOpenRelationships} />
+          ? <CreateBatch projectId={projectId} projectRevision={projectRevision} chapters={orderedChapters} archived={archived} relationshipMode={relationshipMode} relationshipModeError={relationshipModeError} request={request} close={() => { setCreating(false) }} created={created} failed={refreshed} openRelationships={onOpenRelationships} />
           : selectedBatch
-            ? <BatchDetail batch={selectedBatch} projectRevision={projectRevision} chapters={orderedChapters} archived={archived} relationshipMode={relationshipMode} request={request} refreshed={refreshed} openChapter={onOpenChapter} openRelationships={onOpenRelationships} />
+            ? <BatchDetail key={selectedBatch.id} batch={selectedBatch} projectRevision={projectRevision} chapters={orderedChapters} archived={archived} relationshipMode={relationshipMode} request={request} refreshed={refreshed} openChapter={onOpenChapter} openRelationships={onOpenRelationships} />
             : <div className="ns-batches__empty"><strong>{loading ? '正在读取批次…' : '还没有批量任务'}</strong><span>使用右上角入口，选择已有章节或让 AI 规划后续章节。</span></div>}
       </div>}
     </div>
@@ -163,31 +147,35 @@ function CreateBatch({ projectId, projectRevision, chapters, archived, relations
   const [count, setCount] = useState(5)
   const [pending, setPending] = useState<PendingCreation | null>(null)
   const [busy, setBusy] = useState(false)
+  const submitting = useRef(false)
   const [error, setError] = useState<string | null>(null)
 
   const toggleChapter = (chapterId: string, checked: boolean) => setSelectedIds(current => checked ? current.includes(chapterId) ? current : [...current, chapterId] : current.filter(id => id !== chapterId))
-  const moveSelected = (chapterId: string, delta: number) => setSelectedIds(current => moveId(current, chapterId, delta))
+  const moveSelected = (chapterId: string, delta: number) => { setPending(null); setSelectedIds(current => moveId(current, chapterId, delta)) }
 
   const submit = async (confirmed = false) => {
-    const creation: PendingCreation = mode === 'selected'
-      ? { mode, automationMode, chapterIds: selectedIds, count: selectedIds.length }
-      : { mode, automationMode, startChapterId, count }
+    const creation = confirmed ? pending : mode === 'selected'
+      ? { mode, automationMode, chapterIds: selectedIds, count: selectedIds.length, projectRevision }
+      : { mode, automationMode, startChapterId, count, projectRevision }
+    if (!creation || archived || submitting.current) return
     if (creation.count < 1 || creation.count > 20) { setError('单批必须为 1—20 章。'); return }
     if (mode === 'selected' && selectedIds.length === 0) { setError('请至少选择一章。'); return }
     if (mode === 'continuous' && !startChapterId) { setError('请选择连续规划的起始章节。'); return }
     if (!confirmed && (automationMode === 'yolo' || creation.count >= 10)) { setPending(creation); return }
+    const release = acquireAction(submitting)
+    if (!release) return
     setBusy(true); setError(null)
     try {
-      const batch = await request<ChapterGenerationBatch>(`/projects/${encodeURIComponent(projectId)}/batches`, { method: 'POST', body: JSON.stringify({ ...creation, confirmed: confirmed || undefined, projectRevision }) })
+      const batch = await request<ChapterGenerationBatch>(`/projects/${encodeURIComponent(projectId)}/batches`, { method: 'POST', body: JSON.stringify({ ...creation, confirmed: confirmed || undefined }) })
       await created(batch)
     } catch (cause) { setError(errorMessage(cause)); setPending(null); await failed() }
-    finally { setBusy(false) }
+    finally { release(); setBusy(false) }
   }
 
-  return <div className="ns-batches__create">
-    <header><div><span>创建批次</span><h2>编排下一段故事</h2></div><button type="button" onClick={close}>取消</button></header>
+  return <div className="ns-batches__create" aria-busy={busy}>
+    <header><div><span>创建批次</span><h2>编排下一段故事</h2></div><button type="button" disabled={busy} onClick={close}>取消</button></header>
     <div className="ns-batches__mode" role="tablist" aria-label="批次来源"><button type="button" role="tab" aria-selected={mode === 'continuous'} onClick={() => { setMode('continuous'); setPending(null) }}>规划后续 N 章</button><button type="button" role="tab" aria-selected={mode === 'selected'} onClick={() => { setMode('selected'); setPending(null) }}>选择已有章节</button></div>
-    <section className="ns-batches__create-body">
+    <section className="ns-batches__create-body" onChangeCapture={() => { if (pending) setPending(null) }}>
       {mode === 'continuous' ? <div className="ns-batches__continuous">
         <label><span>从哪一章承接</span><select value={startChapterId} onChange={event => { setStartChapterId(event.target.value) }}>{chapters.map(chapter => <option key={chapter.id} value={chapter.id}>第 {chapter.chapterNumber} 章 · {chapter.title}</option>)}</select></label>
         <label><span>自动规划章节数</span><input type="number" min={1} max={20} value={count} onChange={event => { setCount(clampCount(Number(event.target.value))) }} /></label>
@@ -197,7 +185,7 @@ function CreateBatch({ projectId, projectRevision, chapters, archived, relations
       {relationshipModeError && <div className="ns-batches__relationship-gate"><span><strong>关系自动提取设置暂时未读取</strong>仍可选择 YOLO；关系设置不会作为批次启动条件。</span>{openRelationships && <button type="button" onClick={openRelationships}>查看实体关系</button>}</div>}
       {relationshipMode === 'off' && <div className="ns-batches__relationship-gate"><span><strong>关系自动提取已关闭</strong>仍可使用 YOLO；本批次不会自动提取关系候选。</span>{openRelationships && <button type="button" onClick={openRelationships}>前往实体关系</button>}</div>}
       <div className="ns-batches__quality-note"><strong>边界说明</strong><span>YOLO 只代表跳过人工审批，不代表真正质量审校。剧情、人物、时间线、文风检查目前都是流程占位，不能证明正文没有矛盾。</span></div>
-      {pending && <div className="ns-batches__confirm" role="alertdialog" aria-label="确认高成本批次"><strong>{pending.automationMode === 'yolo' ? '确认启用有界 YOLO' : `确认一次规划 ${pending.count} 章`}</strong><p>{pending.automationMode === 'yolo' ? '该批次会自动批准并连续运行，仍会在章节真正未完成、版本变化或需要作者检查时暂停。' : '10 章以上会产生较高模型调用成本，并让计划审阅范围变大。'}</p><div><button type="button" onClick={() => { setPending(null) }}>返回调整</button><button type="button" className="ns-batches__primary" onClick={() => { void submit(true) }}>我已理解，继续</button></div></div>}
+      {pending && <div className="ns-batches__confirm" data-novel-appear role="alertdialog" aria-label="确认高成本批次"><strong>{pending.automationMode === 'yolo' ? '确认启用有界 YOLO' : `确认一次规划 ${pending.count} 章`}</strong><p>{pending.automationMode === 'yolo' ? '该批次会自动批准并连续运行，仍会在章节真正未完成、版本变化或需要作者检查时暂停。' : '10 章以上会产生较高模型调用成本，并让计划审阅范围变大。'}</p><div><button type="button" disabled={busy} onClick={() => { setPending(null) }}>返回调整</button><button type="button" className="ns-batches__primary" disabled={busy} data-novel-feedback onClick={() => { void submit(true) }}>{busy ? '正在建立…' : '我已理解，继续'}</button></div></div>}
       {error && <div className="ns-batches__inline-error" role="alert">{error}</div>}
     </section>
     <footer><span>默认 5 章 · 单批上限 20 章</span><button type="button" className="ns-batches__primary" disabled={archived || busy || Boolean(pending)} onClick={() => { void submit() }}>{busy ? '正在建立…' : '生成批次计划'}</button></footer>
@@ -251,7 +239,7 @@ function BatchDetail({ batch, projectRevision, chapters, archived, relationshipM
   const notice = batchNotice(batch)
   return <article className="ns-batches__batch">
     <header className="ns-batches__batch-header"><div><span>{batch.mode === 'continuous' ? '连续章节' : '选定章节'} · {batch.automationMode.toUpperCase()}</span><h2>{batch.mode === 'continuous' ? `规划并生成后续 ${batch.requestedCount} 章` : `按顺序生成 ${batch.requestedCount} 章`}</h2></div><BatchStatus status={batch.status} /></header>
-    <div className="ns-batches__progress"><i style={{ width: `${progress}%` }} /><span>{completed} / {batch.items.length || batch.requestedCount} 已处理</span></div>
+    <div className="ns-batches__progress"><i data-novel-progress style={{ width: '100%', transform: `scaleX(${progress / 100})` }} /><span>{completed} / {batch.items.length || batch.requestedCount} 已处理</span></div>
     {batch.automationMode === 'yolo' && relationshipMode === 'off' && <div className="ns-batches__relationship-gate"><span><strong>关系自动提取已关闭</strong>批次仍可运行，但不会自动提取关系候选。</span>{openRelationships && <button type="button" onClick={openRelationships}>前往实体关系</button>}</div>}
     {batch.status === 'awaiting_plan_approval' ? <PlanApproval items={planItems} setItems={setPlanItems} busy={Boolean(busy)} approve={() => { void approvePlan() }} /> : <BatchQueue batch={batch} chapters={chapters} archived={archived} busy={busy} reorder={reorder} askSkip={itemId => { setConfirmAction({ type: 'skip', itemId }) }} openChapter={openChapter} />}
     {notice && <div className="ns-batches__blocked" data-tone={notice.tone}><strong>{notice.title}</strong><span>{notice.message}</span></div>}

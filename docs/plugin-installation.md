@@ -2,9 +2,57 @@
 
 ## 当前状态
 
-Script Studio 正在进行架构重构，当前没有可供用户安装的正式版本。仓库中的历史 Bundle 不能代表目标产品，不应作为 Script Studio 发布。
+DeepSeek Harness 本地开发预览使用独立的 GitHub prerelease 渠道。正式发布需定义 Codex 插件、DeepSeek Harness 插件和 Script Studio 云 API 的兼容版本。
 
-正式发布必须同时定义 Codex plugin、DeepSeek Harness plugin 和 Script Studio 云 API 的兼容版本。发布前 README 不提供占位下载链接或不可执行安装命令。
+## 安装 DSH 本地示例
+
+从标有「本地示例」的 `script-studio-v*-preview.*` prerelease 下载 `script-studio-dsh-adapter-*.tgz`、`SHA256SUMS` 和 `release-manifest.json`。`v*` 标签对应历史 Novel Studio Bundle。[GitHub Releases](https://github.com/XucroYuri/dsh-script/releases)
+
+预览需要 Node.js 24、pnpm 和 DeepSeek Harness `0.1.0-rc.7`。如果需要为预览安装该 Harness 版本，使用以下命令固定在 rc.7 发布时兼容的依赖范围。rc.7 的上游安装命令会将路径传给 Windows 命令解释器，在 Windows 上请使用路径中没有空格的下载目录。
+
+```bash
+npm install --global --before=2026-08-18T00:00:00Z @deepseek-ai/dsh@0.1.0-rc.7
+dsh --version
+dsh plugin --profile web add ./script-studio-dsh-adapter-0.1.1-preview.1.tgz
+dsh web
+```
+
+从网页侧边栏打开「剧本工作室」即可浏览预置项目、创建一季及首集。所有示例数据保存在内存中，重启 Harness 后重置。云端存储、生产登录和团队协作处于开发阶段。移除预览的命令如下。
+
+```bash
+dsh plugin --profile web remove @script-studio/dsh-adapter
+```
+
+## 发布与复验 DSH 预览
+
+1. 确认 `main` 的目标提交通过 `CI`，工作树干净，并从该提交创建与适配器版本完全匹配的标签。例如 `0.1.1-preview.1` 对应 `script-studio-v0.1.1-preview.1`。
+2. 推送标签后查看 `Script Studio Preview` 工作流。它从干净提交打包一次，Linux、Windows、macOS 下载并验证同一 tarball，在隔离 Harness profile 中执行安装、组合、移除、复装。成功后 GitHub 为该 tarball 生成 provenance 并发布 prerelease。
+3. 从 GitHub Release 下载附件。对照 `SHA256SUMS` 复算 SHA-256，并使用支持 attestations 的 GitHub CLI 核验来源。运行安装门禁复验已下载的附件。
+
+下面使用已通过 `CI` 的 `origin/main` 提交发布预览。
+
+```bash
+git fetch origin main
+tag=script-studio-v0.1.1-preview.1
+commit=$(git rev-parse origin/main)
+git tag -a "$tag" "$commit" -m 'Script Studio 0.1.1-preview.1 · 本地示例'
+git push origin "refs/tags/$tag"
+gh run list --workflow script-studio-preview.yml --commit "$commit"
+```
+
+工作流完成后，在该标签的 checkout 中复验实际附件。
+
+```bash
+tag=script-studio-v0.1.1-preview.1
+artifact=script-studio-dsh-adapter-0.1.1-preview.1.tgz
+gh release view "$tag" --json isPrerelease,assets
+gh release download "$tag" --pattern "$artifact" --pattern SHA256SUMS --pattern release-manifest.json --dir dist/preview-download
+gh attestation verify "dist/preview-download/$artifact" --repo XucroYuri/dsh-script --signer-workflow XucroYuri/dsh-script/.github/workflows/script-studio-preview.yml
+node plugins/dsh-script-studio/scripts/preview-package.mjs verify dist/preview-download
+SCRIPT_STUDIO_INSTALL_SPEC="$PWD/dist/preview-download/$artifact" pnpm test:stage2:package-install
+```
+
+最后两条命令从发布标签对应的仓库 checkout 运行。`verify` 同时校验包版本、提交、文件名、大小及 SHA-256。也可以在下载目录运行 `sha256sum -c SHA256SUMS`（Linux）、`shasum -a 256 -c SHA256SUMS`（macOS）或用 `Get-FileHash -Algorithm SHA256`（PowerShell）对照 `SHA256SUMS`。本地安装 smoke 测试自动使用临时 profile，也可用 `SCRIPT_STUDIO_DSH_BIN` 指向兼容的 `@deepseek-ai/dsh/lib/bin.js`。
 
 ## Codex Plugin 分发目标
 

@@ -18,7 +18,7 @@ describe('Novel Studio first-use and author-safety client', () => {
     expect(client).toContain("window.removeEventListener('beforeunload', warnBeforeUnload)")
     expect(client).toContain("cause.code === 'revision-conflict'")
     expect(client).toContain('latestVersion?.content === value')
-    expect(client).toContain('本地恢复草稿仍保留，请核对后再次保存')
+    expect(client).toContain('确认以本地稿保存新版本')
   })
 
   it('refreshes a succeeded foundation run before React state scheduling can hide the transition', () => {
@@ -69,13 +69,13 @@ describe('Novel Studio first-use and author-safety client', () => {
 
   it('keeps paginated-only relationship edges available to the evidence dialog', () => {
     expect(relationships).toContain('new Map([...(listRelationships ?? []), ...relationships]')
-    expect(relationships).toContain('relationshipById.get(selectedRelationshipId)')
+    expect(relationships).toContain('const relationship = relationshipById.get(relationshipId)')
   })
 
   it('rejects stale async selections across project, batch, memory, relationship and evidence views', () => {
     expect(client).toContain('workspaceRequestRef')
     expect(client).toContain('if (requestId !== workspaceRequestRef.current) return false')
-    expect(batches).toContain('detailRequestRef')
+    expect(batches).toContain('batch.id === selectedBatchId')
     expect(memory).toContain('detailRequestRef')
     expect(relationships).toContain('evidenceRequestRef')
   })

@@ -1,12 +1,11 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { randomUUID } from 'node:crypto'
 import { Context, Service } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import { CallId } from '@deepseek-ai/dsh-llm'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import {
+  createDevHostTools,
   createStage2DevHostFixture,
-  STAGE_2_DEV_ACTOR,
   type Stage2DevHostFixture,
 } from '@script-studio/application'
 import {
@@ -28,6 +27,7 @@ import {
   DomainError,
   type MemberRole,
 } from '@script-studio/domain'
+import { DEV_HOST } from './dev-fixture.js'
 import { HOST_ROUTE, TOOL_SMOKE_ROUTE } from './routes.js'
 
 export { HOST_ROUTE, TOOL_SMOKE_ROUTE } from './routes.js'
@@ -41,11 +41,8 @@ declare module '@deepseek-ai/cordis' {
 export class ScriptStudioHostService extends Service {
   readonly fixture: Stage2DevHostFixture
   readonly identity: HostIdentity = {
-    kind: 'dsh',
-    name: 'DeepSeek Harness',
-    hostVersion: '0.1.0-rc.7',
+    ...DEV_HOST,
     hostInstanceId: `dsh-${process.pid}`,
-    adapterVersion: '0.1.0',
   }
 
   constructor(ctx: Context) {
@@ -249,58 +246,44 @@ function requestFor(service: ScriptStudioHostService, invocation: HostInvocation
 }
 
 function registerTools(ctx: Context, service: ScriptStudioHostService): () => void {
+  const invoke = createDevHostTools({ invoke: invocation => requestFor(service, invocation) }, service.fixture)
   const disposers = [
     ctx.tools.register(defineTool({
       name: 'script_studio_capabilities',
-      description: 'Negotiate the Script Studio Host Contract v1 capabilities for this DeepSeek Harness host.',
+      description: '查看本地剧本示例当前支持的操作。',
       parameters: {},
       output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
-      async execute() {
-        return textResponse(await requestFor(service, { requestId: `dsh-capabilities-${randomUUID()}`, operation: 'capabilities' }))
+      async execute(args, exec) {
+        return textResponse(await invoke('capabilities', args, exec.callId))
       },
     })),
     ctx.tools.register(defineTool({
       name: 'script_studio_get_project_hierarchy',
-      description: 'Read the Team/IP/Project/Season/Episode hierarchy for a local Script Studio project.',
-      parameters: { projectId: { type: 'string', required: true } },
+      description: '读取当前本地示例项目及其分季、分集。直接用 {} 调用。',
+      parameters: { projectId: { type: 'string' } },
       output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
       isConcurrencySafe: () => true,
-      async execute(args) {
-        const projectId = asProjectId(string((args as { projectId?: unknown }).projectId, 'projectId'))
-        return textResponse(await requestFor(service, { requestId: `dsh-hierarchy-${randomUUID()}`, operation: 'get-project-hierarchy', actor: STAGE_2_DEV_ACTOR, payload: { projectId } }))
+      async execute(args, exec) {
+        return textResponse(await invoke('get-project-hierarchy', args, exec.callId))
       },
     })),
     ctx.tools.register(defineTool({
       name: 'script_studio_create_season',
-      description: 'Create one episodic Season and its first Episode using an expected Project revision and idempotency key.',
+      description: '为当前本地示例添加下一季及首集。用 {} 采用默认标题，作者给了标题时只传相应字段。按回执中的 ok 和错误码报告结果。示例在宿主重启后重置。',
       parameters: {
-        projectId: { type: 'string', required: true },
-        seasonId: { type: 'string', required: true },
-        title: { type: 'string', required: true },
-        firstEpisodeId: { type: 'string', required: true },
-        firstEpisodeTitle: { type: 'string', required: true },
-        expectedProjectRevision: { type: 'integer', required: true },
-        idempotencyKey: { type: 'string', required: true },
-        requestHash: { type: 'string', required: true },
+        title: { type: 'string', description: '季标题' },
+        firstEpisodeTitle: { type: 'string', description: '首集标题' },
+        projectId: { type: 'string' },
+        seasonId: { type: 'string' },
+        firstEpisodeId: { type: 'string' },
+        expectedProjectRevision: { type: 'integer' },
+        idempotencyKey: { type: 'string' },
+        requestHash: { type: 'string' },
       },
       output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
-      async execute(args) {
-        const input = args as Record<string, unknown>
-        return textResponse(await requestFor(service, {
-          requestId: `dsh-create-season-${randomUUID()}`,
-          operation: 'create-season',
-          actor: STAGE_2_DEV_ACTOR,
-          payload: {
-            projectId: asProjectId(string(input.projectId, 'projectId')),
-            seasonId: asSeasonId(string(input.seasonId, 'seasonId')),
-            title: string(input.title, 'title'),
-            firstEpisodeId: asEpisodeId(string(input.firstEpisodeId, 'firstEpisodeId')),
-            firstEpisodeTitle: string(input.firstEpisodeTitle, 'firstEpisodeTitle'),
-            expectedProjectRevision: positiveInteger(input.expectedProjectRevision, 'expectedProjectRevision'),
-            idempotencyKey: asIdempotencyKey(string(input.idempotencyKey, 'idempotencyKey')),
-            requestHash: asRequestHash(string(input.requestHash, 'requestHash')),
-          },
-        }))
+      async execute(args, exec) {
+        const callId = JSON.stringify([exec.agent?.id, exec.callId])
+        return textResponse(await invoke('create-season', args, callId, exec.signal))
       },
     })),
   ]

@@ -17,7 +17,7 @@ describe('Novel Studio before-leave draft flush', () => {
     expect(clientSource).toContain('if (savingPromiseRef.current) await savingPromiseRef.current')
     expect(clientSource).toContain("if (dirtyRef.current) await save('user')")
     expect(clientSource).toContain('api<ChapterDetail>(`/chapters/${encodeURIComponent(chapter.id)}/drafts`')
-    expect(clientSource).toContain('baseRevision: revisionRef.current')
+    expect(clientSource).toContain('baseRevision: reviewedConflict?.revision ?? revisionRef.current')
     expect(clientSource).toContain('revisionRef.current = savedChapter.revision')
     expect(clientSource).toContain('readOnly={readOnly || saving || rewriteBusy}')
   })

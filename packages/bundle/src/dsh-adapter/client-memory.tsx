@@ -59,7 +59,8 @@ export function MemoryBrowserPanel({ projectId, projectRevision, archived = fals
   const [detailLoading, setDetailLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [detailError, setDetailError] = useState<string | null>(null)
-  const [editorOpen, setEditorOpen] = useState(false)
+  const [editor, setEditor] = useState<{ source: MemoryItem | null } | null>(null)
+  const [refreshVersion, setRefreshVersion] = useState(0)
   const listRequestRef = useRef(0)
   const detailRequestRef = useRef(0)
 
@@ -90,15 +91,15 @@ export function MemoryBrowserPanel({ projectId, projectRevision, archived = fals
       if (requestId === listRequestRef.current) setError(errorMessage(cause))
     } finally {
       if (requestId === listRequestRef.current) {
-        if (cursor) setLoadingMore(false)
-        else if (!quiet) setLoading(false)
+        setLoadingMore(false)
+        setLoading(false)
       }
     }
   }, [projectId, queryString, request])
 
   const loadDetail = useCallback(async (itemId: string) => {
     const requestId = ++detailRequestRef.current
-    setDetailLoading(true)
+    setDetailLoading(true); setDetailError(null)
     try {
       const [item, history] = await Promise.all([
         request<MemoryItem>(`/memory/${encodeURIComponent(itemId)}`),
@@ -128,24 +129,24 @@ export function MemoryBrowserPanel({ projectId, projectRevision, archived = fals
     setFilter(emptyFilter); setPage(null); setSelected(null); setSelectedId(null); setMobileDetail(false); setConflicts([]); void loadConflicts()
   }, [loadConflicts, projectId])
   useEffect(() => {
+    setLoading(true); setLoadingMore(false)
     const timer = window.setTimeout(() => { void loadList() }, filter.q ? 240 : 0)
-    return () => { window.clearTimeout(timer) }
-  }, [loadList, filter.q])
+    return () => { window.clearTimeout(timer); listRequestRef.current += 1 }
+  }, [loadList, filter.q, refreshVersion])
   useEffect(() => {
-    if (!selectedId) { setSelected(null); setRevisions([]); return }
+    if (!selectedId) { setSelected(null); setRevisions([]); setDetailLoading(false); setDetailError(null); return }
     void loadDetail(selectedId)
-  }, [loadDetail, selectedId])
+    return () => { detailRequestRef.current += 1 }
+  }, [loadDetail, selectedId, refreshVersion])
 
   const chooseItem = (itemId: string) => {
-    setSelectedId(itemId); setDetailTab('content'); setEditorOpen(false)
+    setSelectedId(itemId); setDetailTab('content'); setEditor(null)
     if (narrow) setMobileDetail(true)
   }
 
-  const reloadAfterMutation = async (itemId?: string) => {
-    await onProjectChanged?.()
-    await loadList(true)
-    await loadConflicts()
-    if (itemId ?? selectedId) await loadDetail((itemId ?? selectedId)!)
+  const reloadAfterMutation = async () => {
+    setRefreshVersion(version => version + 1)
+    await Promise.all([onProjectChanged?.(), loadConflicts()])
   }
 
   const rescan = async () => {
@@ -153,11 +154,13 @@ export function MemoryBrowserPanel({ projectId, projectRevision, archived = fals
     setScanBusy(true); setError(null)
     try {
       const result = await request<MemoryRescanResponse>(`/projects/${encodeURIComponent(projectId)}/memory/rescan`, { method: 'POST', body: JSON.stringify({ projectRevision }) })
-      setConflicts(result.conflicts); await onProjectChanged?.(); await loadList(true)
+      setConflicts(result.conflicts); setRefreshVersion(version => version + 1); await onProjectChanged?.()
     } catch (cause) { setError(errorMessage(cause)) }
     finally { setScanBusy(false) }
   }
 
+  const currentItem = selected?.id === selectedId ? selected : null
+  const createMemory = () => { setEditor({ source: null }); if (narrow) setMobileDetail(true) }
   return <section className="ns-memory" aria-label="记忆浏览器">
     <style>{memoryStyles}</style>
     <header className="ns-memory__header">
@@ -168,7 +171,7 @@ export function MemoryBrowserPanel({ projectId, projectRevision, archived = fals
       </div>
       <div className="ns-memory__header-actions">
         <strong>{page?.total ?? 0}</strong><span>条记忆</span>
-        {!archived && <div><button type="button" disabled={scanBusy} onClick={() => { void rescan() }}>{scanBusy ? '扫描中…' : '重新扫描'}</button><button type="button" className="ns-memory__primary" onClick={() => { setSelected(null); setEditorOpen(true); if (narrow) setMobileDetail(true) }}>新建作者记忆</button></div>}
+        {!archived && <div><button type="button" disabled={scanBusy} onClick={() => { void rescan() }}>{scanBusy ? '扫描中…' : '重新扫描'}</button><button type="button" className="ns-memory__primary" data-novel-feedback onClick={createMemory}>新建作者记忆</button></div>}
       </div>
     </header>
 
@@ -188,20 +191,22 @@ export function MemoryBrowserPanel({ projectId, projectRevision, archived = fals
       {(!narrow || !mobileDetail) && <MemoryList items={page?.items ?? []} total={page?.total ?? 0} nextCursor={page?.nextCursor ?? null} selectedId={selectedId} loading={loading} loadingMore={loadingMore} filtered={activeFilterCount(filter) > 0} choose={chooseItem} loadMore={cursor => loadList(true, cursor)} />}
 
       {(!narrow || mobileDetail) && <div className="ns-memory__detail">
-        {narrow && <button type="button" className="ns-memory__back" onClick={() => { setMobileDetail(false); setEditorOpen(false) }}>← 返回记忆列表</button>}
-        {editorOpen
+        {narrow && <button type="button" className="ns-memory__back" onClick={() => { setMobileDetail(false); setEditor(null) }}>← 返回记忆列表</button>}
+        {editor
           ? <MemoryEditor
-              source={selected}
+              key={editor.source?.id ?? 'new'}
+              source={editor.source}
               archived={archived}
               request={request}
               projectId={projectId}
               projectRevision={projectRevision}
-              close={() => { setEditorOpen(false) }}
-              saved={async item => { setEditorOpen(false); setSelectedId(item.id); await reloadAfterMutation(item.id) }}
+              close={() => { setEditor(null) }}
+              saved={async item => { setEditor(null); setSelectedId(item.id); await reloadAfterMutation() }}
             />
-          : selected
+          : currentItem
             ? <MemoryDetail
-                item={selected}
+                key={currentItem.id}
+                item={currentItem}
                 revisions={revisions}
                 limited={historyLimited}
                 tab={detailTab}
@@ -210,11 +215,12 @@ export function MemoryBrowserPanel({ projectId, projectRevision, archived = fals
                 error={detailError}
                 archived={archived}
                 projectRevision={projectRevision}
-                edit={() => { setEditorOpen(true) }}
+                edit={() => { setEditor({ source: currentItem }) }}
                 request={request}
                 changed={() => reloadAfterMutation()}
               />
-            : <MemoryEmpty loading={detailLoading || loading} trulyEmpty={Boolean(page && page.total === 0 && activeFilterCount(filter) === 0)} canCreate={!archived} create={() => { setEditorOpen(true) }} />}
+            : selectedId && detailError ? <Notice message={detailError} retry={() => { void loadDetail(selectedId) }} />
+            : <MemoryEmpty loading={Boolean(selectedId) || loading} trulyEmpty={Boolean(page && page.total === 0 && activeFilterCount(filter) === 0)} canCreate={!archived} create={createMemory} />}
       </div>}
     </div>
   </section>
@@ -249,7 +255,7 @@ function MemoryList({ items, total, nextCursor, selectedId, loading, loadingMore
         <span className="ns-memory__item-meta"><i data-origin={item.origin}>{item.origin === 'user' ? '作者' : '派生'}</i>{memoryCategoryLabel(item.category)} · {memoryScopeLabel(item.scope)} · v{item.revision}</span>
       </button>)}
       {!loading && items.length === 0 && <div className="ns-memory__list-empty"><strong>{filtered ? '没有匹配记忆' : '还没有记忆'}</strong><span>{filtered ? '调整搜索词或清除筛选后再试。' : '批准创作准备或章节后会生成派生记忆，也可以新建作者记忆。'}</span></div>}
-      {nextCursor && <button type="button" className="ns-memory__load-more" disabled={loadingMore} onClick={() => { void loadMore(nextCursor) }}>{loadingMore ? '正在加载…' : `加载更多（剩余 ${Math.max(0, total - items.length)} 条）`}</button>}
+      {nextCursor && <button type="button" className="ns-memory__load-more" disabled={loading || loadingMore} data-novel-feedback onClick={() => { void loadMore(nextCursor) }}>{loadingMore ? '正在加载…' : `加载更多（剩余 ${Math.max(0, total - items.length)} 条）`}</button>}
     </div>
   </div>
 }
@@ -473,6 +479,9 @@ const memoryCategoryOptions: ReadonlyArray<readonly [MemoryCategory,string]> = [
 const scopeOptions: ReadonlyArray<readonly [MemoryItem['scope'],string]> = [['project','项目'],['book','全书'],['volume','卷'],['arc','篇章'],['chapter','章节'],['foundation','创作基建']]
 
 const memoryStyles = `
+.ns-memory > .ns-memory__workspace{grid-row:3}
+.ns-memory__workspace--narrow > :is(.ns-memory__list,.ns-memory__detail){grid-row:2}
+.ns-memory__item{content-visibility:auto;contain-intrinsic-block-size:auto 74px}
 .ns-memory { --m-bg:var(--dsw-alias-bg-base,#fff);--m-layer:var(--dsw-alias-bg-layer-1,#fff);--m-module:var(--dsw-alias-bg-module-platform,#f5f6f7);--m-hover:var(--dsw-specific-sidebar-nav-item-hover,#f1f3f5);--m-active:var(--dsw-specific-sidebar-nav-item-active,#e9ecf2);--m-text:var(--dsw-alias-label-primary,#202124);--m-muted:var(--dsw-alias-label-secondary,#666b73);--m-faint:var(--dsw-alias-label-tertiary,#8a9099);--m-border:var(--dsw-alias-border-l2,rgba(0,0,0,.1));--m-border-soft:var(--dsw-alias-border-l1,rgba(0,0,0,.05));--m-brand:var(--dsw-alias-state-business-primary,#4176e6);--m-danger:var(--dsw-alias-state-error-primary,#c73737);height:100%;min-width:0;display:grid;grid-template-rows:auto auto minmax(0,1fr);overflow:hidden;color:var(--m-text);background:var(--m-bg);font-family:var(--dsw-font-family,"PingFang SC","Microsoft YaHei",sans-serif)}
 .ns-memory *{box-sizing:border-box}.ns-memory button,.ns-memory input,.ns-memory select,.ns-memory textarea{font:inherit}.ns-memory :is(button,input,select,textarea):focus-visible{outline:2px solid var(--m-brand);outline-offset:2px}
 .ns-memory__header{display:flex;align-items:flex-end;justify-content:space-between;gap:24px;padding:20px 24px 17px;border-bottom:1px solid var(--m-border-soft)}.ns-memory__header h1{margin:3px 0 0;font-size:22px;line-height:1.2;letter-spacing:-.025em}.ns-memory__header p{max-width:620px;margin:6px 0 0;color:var(--m-muted);font-size:12px;line-height:1.55}.ns-memory__eyebrow{color:var(--m-faint);font-size:9px;font-weight:600;letter-spacing:.08em}.ns-memory__header-actions{display:grid;grid-template-columns:auto auto;align-items:baseline;gap:1px 6px;flex:none}.ns-memory__header-actions strong{font-size:18px;font-variant-numeric:tabular-nums}.ns-memory__header-actions span{color:var(--m-faint);font-size:10px}.ns-memory__header-actions>div{grid-column:1/-1;display:flex;gap:6px;margin-top:7px}.ns-memory__header-actions button{min-height:33px;padding:0 9px;border:1px solid var(--m-border);border-radius:7px;color:var(--m-text);background:var(--m-layer);cursor:pointer;font-size:10px;white-space:nowrap}.ns-memory__header-actions .ns-memory__primary{margin:0}

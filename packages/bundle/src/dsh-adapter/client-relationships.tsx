@@ -49,6 +49,7 @@ export interface EntityRelationshipsPanelProps {
   candidates?: readonly EntityRelationshipCandidate[]
   evidenceByRelationshipId?: Readonly<Record<string, readonly EntityRelationshipEvidence[]>>
   loading?: boolean
+  refreshing?: boolean
   error?: string | null
   narrow?: boolean
   initialMode?: EntityRelationshipsViewMode
@@ -101,6 +102,7 @@ export function EntityRelationshipsPanel({
   candidates = [],
   evidenceByRelationshipId = {},
   loading = false,
+  refreshing = false,
   error = null,
   narrow,
   initialMode = 'graph',
@@ -120,7 +122,8 @@ export function EntityRelationshipsPanel({
   const [localQueryState, setLocalQueryState] = useState<RelationshipQueryState>(() => initialRelationshipQuery(initialRootEntityId))
   const filters = queryState ?? localQueryState
   const [focusedNodeId, setFocusedNodeId] = useState<string | null>(initialRootEntityId)
-  const [selectedRelationshipId, setSelectedRelationshipId] = useState<string | null>(null)
+  const [selectedRelationship, setSelectedRelationship] = useState<EntityRelationship | null>(null)
+  const selectedRelationshipId = selectedRelationship?.id ?? null
   const [localEvidence, setLocalEvidence] = useState<Record<string, readonly EntityRelationshipEvidence[]>>({})
   const [evidenceLoad, setEvidenceLoad] = useState<EvidenceLoadState>({ relationshipId: null, status: 'idle', error: null })
   const [candidateBusyId, setCandidateBusyId] = useState<string | null>(null)
@@ -130,6 +133,7 @@ export function EntityRelationshipsPanel({
   const evidenceCloseRef = useRef<HTMLButtonElement>(null)
   const evidenceOpenerRef = useRef<HTMLButtonElement | null>(null)
   const evidenceRequestRef = useRef(0)
+  const tabsRef = useRef<HTMLDivElement>(null)
 
   const nodeById = useMemo(() => new Map(entityOptions.map(node => [node.id, node])), [entityOptions])
   const normalizedQuery = normalizeRelationshipText(filters.q).toLowerCase()
@@ -154,7 +158,7 @@ export function EntityRelationshipsPanel({
     .sort((left, right) => relationshipSortKey(left, nodeById).localeCompare(relationshipSortKey(right, nodeById), 'zh-CN')),
   [filters.atStoryOrder, filters.category, filters.factLayer, nodeById, normalizedQuery, relationships])
 
-  const visibleListRelationships = useMemo(() => (listRelationships ?? relationships)
+  const visibleListRelationships = useMemo(() => listRelationships ?? relationships
     .filter(relationship => relationship.status === 'active')
     .filter(relationship => filters.factLayer === 'all' || relationship.factLayer === filters.factLayer)
     .filter(relationship => filters.category === 'all' || relationship.category === filters.category)
@@ -178,7 +182,6 @@ export function EntityRelationshipsPanel({
   const reviewCandidates = useMemo(() => candidates.filter(candidate => candidate.status === 'pending' || candidate.status === 'ambiguous'), [candidates])
   const effectiveMode: EntityRelationshipsViewMode = compact && mode === 'graph' ? 'list' : mode
   const relationshipById = useMemo(() => new Map([...(listRelationships ?? []), ...relationships].map(item => [item.id, item])), [listRelationships, relationships])
-  const selectedRelationship = selectedRelationshipId ? relationshipById.get(selectedRelationshipId) ?? null : null
   const selectedEvidence = selectedRelationshipId
     ? localEvidence[selectedRelationshipId] ?? evidenceByRelationshipId[selectedRelationshipId]
     : undefined
@@ -224,18 +227,21 @@ export function EntityRelationshipsPanel({
   }
 
   function openEvidence(relationshipId: string, opener: HTMLButtonElement): void {
+    const relationship = relationshipById.get(relationshipId)
+    if (!relationship) return
     evidenceOpenerRef.current = opener
-    setSelectedRelationshipId(relationshipId)
+    setSelectedRelationship(relationship)
     void loadEvidence(relationshipId)
   }
 
   function closeEvidence(): void {
     evidenceRequestRef.current += 1
-    setSelectedRelationshipId(null)
+    setSelectedRelationship(null)
     setEvidenceLoad({ relationshipId: null, status: 'idle', error: null })
     const opener = evidenceOpenerRef.current
     evidenceOpenerRef.current = null
-    if (opener) requestAnimationFrame(() => { opener.focus() })
+    if (opener?.isConnected) opener.focus()
+    else tabsRef.current?.focus({ preventScroll: true })
   }
 
   function handleEvidenceDialogKeyDown(event: ReactKeyboardEvent<HTMLDivElement>): void {
@@ -323,7 +329,7 @@ export function EntityRelationshipsPanel({
     <header className="ns-rel__header">
       <div>
         <h2>实体关系</h2>
-        <p>关系事实与来源证据分开保存。AI 提取结果需要确认后才进入关系事实。</p>
+        <p role="status">{refreshing ? '正在更新实体关系…' : '关系事实与来源证据分开保存。AI 提取结果需要确认后才进入关系事实。'}</p>
       </div>
       <div className="ns-rel__summary" aria-label="关系概况">
         <strong>{relationships.filter(item => item.status === 'active').length}</strong><span>条关系</span>
@@ -331,7 +337,7 @@ export function EntityRelationshipsPanel({
       </div>
     </header>
 
-    <div className="ns-rel__tabs" role="tablist" aria-label="关系查看方式">
+    <div ref={tabsRef} className="ns-rel__tabs" role="tablist" tabIndex={-1} aria-label="关系查看方式">
       <ModeButton mode="graph" current={effectiveMode} disabled={compact} setMode={setMode}>关系图</ModeButton>
       <ModeButton mode="list" current={effectiveMode} setMode={setMode}>关系列表</ModeButton>
       <ModeButton mode="candidates" current={effectiveMode} setMode={setMode}>待确认 <span className="ns-rel__count">{reviewCandidates.length}</span></ModeButton>
@@ -368,8 +374,8 @@ export function EntityRelationshipsPanel({
           ? <RelationshipList relationships={visibleListRelationships} total={listTotal ?? visibleListRelationships.length} nextCursor={listNextCursor ?? null} loadingMore={listLoadingMore} onLoadMore={onLoadMoreRelationships} nodeById={nodeById} compact={compact} openEvidence={openEvidence} />
           : <CandidateReview nodes={entityOptions} candidates={reviewCandidates} busyId={candidateBusyId} readOnly={!onDecideCandidate && !onDecideCandidates} decide={decideCandidate} decideBatch={decideCandidateBatch} />}
 
-    {selectedRelationship && <div className="ns-rel__dialog-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) closeEvidence() }}>
-      <div ref={evidenceDialogRef} className="ns-rel__dialog" role="dialog" aria-modal="true" aria-label={`关系证据：${relationshipSentence(selectedRelationship, nodeById)}`} onKeyDown={handleEvidenceDialogKeyDown}>
+    {selectedRelationship && <div className="ns-rel__dialog-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) { event.preventDefault(); closeEvidence() } }}>
+      <div ref={evidenceDialogRef} className="ns-rel__dialog" data-novel-appear role="dialog" aria-modal="true" aria-label={`关系证据：${relationshipSentence(selectedRelationship, nodeById)}`} onKeyDown={handleEvidenceDialogKeyDown}>
         <div className="ns-rel__dialog-header"><div><span>关系证据</span><h3>{relationshipSentence(selectedRelationship, nodeById)}</h3></div><button ref={evidenceCloseRef} type="button" onClick={closeEvidence}>关闭</button></div>
         <dl className="ns-rel__facts"><div><dt>事实层</dt><dd>{factLayerLabel(selectedRelationship.factLayer)}</dd></div><div><dt>有效区间</dt><dd>{storyRangeLabel(selectedRelationship)}</dd></div><div><dt>来源方式</dt><dd>{createdByLabel(selectedRelationship.createdBy)}</dd></div></dl>
         {evidenceLoad.relationshipId === selectedRelationship.id && evidenceLoad.status === 'loading'

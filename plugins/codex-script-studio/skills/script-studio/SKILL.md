@@ -1,14 +1,16 @@
 ---
 name: script-studio
-description: Use the Script Studio Host Contract to inspect a screenplay hierarchy or create an episodic Season.
+description: Read the local Script Studio example project or add its next season and first episode.
 ---
 
 # Script Studio
 
-Use the `script-studio` MCP tools for the current local development slice:
+Use the `script-studio` MCP tools when the author wants to read or update the local example.
 
-- `script_studio_capabilities` negotiates Host Contract v1 capabilities;
-- `script_studio_get_project_hierarchy` reads the Team/IP/Project/Season/Episode hierarchy;
-- `script_studio_create_season` creates one episodic Season and its first Episode with an expected Project revision and idempotency key.
+- Call `script_studio_capabilities` with `{}` to see which operations are available.
+- Call `script_studio_get_project_hierarchy` with `{}` to read the example project, seasons, and episodes.
+- Call `script_studio_create_season` with `{}` to add the next season and its first episode. Pass `title`, `firstEpisodeTitle`, or both only when the author supplies them. The tool fills in the remaining fields.
 
-The local fixture is deterministic and development-only. It is not cloud storage, authentication, real-time collaboration, or production authorization. Do not claim that a local result has been approved or written to Canon. Preserve stable error codes when reporting failures.
+Report the titles and positions from the tool response. Preserve the error code if the call fails. After `revision-conflict`, read the example again and show the updated target for the author to confirm. If the outcome is unknown, read the hierarchy to check for the addition before issuing a new call.
+
+State that the result belongs to the Codex plugin's in-memory example and resets when its MCP server restarts. Report only capabilities and changes confirmed by the tools.

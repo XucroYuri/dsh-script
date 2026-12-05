@@ -8,6 +8,10 @@ Script Studio 以 `Team / IP / Project / Season / Episode` 组织专业剧本开
 
 本仓库正在进行架构重构。Stage 2 双宿主最小闭环已在本地开发环境完成验收；尚未发布可用于生产的 Script Studio 正式版本。现有 `packages/bundle` 是历史实现资产，不代表目标产品结构，也不应继续作为新增 Team、云协作或 Codex 功能的承载层。
 
+## 试用本地示例
+
+在 DeepSeek Harness 0.1.0-rc.7 的侧边栏打开“剧本工作室”，即可查看《潮汐尽头》的分季和分集，按当前顺序添加下一季及首集。Codex 可用自然语言查看或添加，每个宿主进程的示例在重启后重置。DSH 预览的安装方式、兼容版本及工件校验见[安装指南](docs/plugin-installation.md)。
+
 ## 产品模型
 
 ```text
