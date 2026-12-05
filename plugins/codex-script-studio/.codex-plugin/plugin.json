@@ -1,7 +1,7 @@
 {
   "name": "script-studio-codex",
   "version": "0.1.0",
-  "description": "Script Studio screenplay development tools for Codex.",
+  "description": "Read and extend the local Script Studio screenplay example in Codex.",
   "author": {
     "name": "XucroYuri",
     "url": "https://github.com/XucroYuri"
@@ -19,8 +19,8 @@
   "mcpServers": "./.mcp.json",
   "interface": {
     "displayName": "Script Studio",
-    "shortDescription": "Build episodic and feature-film screenplays",
-    "longDescription": "Use the shared Script Studio Host Contract to inspect a screenplay project hierarchy and create an episodic Season with its first Episode.",
+    "shortDescription": "Explore a local screenplay example",
+    "longDescription": "Read the local Script Studio example and add the next season with its first episode. The in-memory example resets when the plugin's MCP server restarts.",
     "developerName": "XucroYuri",
     "category": "Productivity",
     "capabilities": [
@@ -29,8 +29,8 @@
     ],
     "websiteURL": "https://github.com/XucroYuri/dsh-script",
     "defaultPrompt": [
-      "Inspect the current Script Studio project hierarchy",
-      "Create the next episodic Season in Script Studio"
+      "Show the local example project's seasons and episodes",
+      "Add the next season and its first episode to the local example"
     ],
     "brandColor": "#4176E6",
     "screenshots": []

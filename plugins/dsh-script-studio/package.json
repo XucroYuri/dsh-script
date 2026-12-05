@@ -1,8 +1,8 @@
 {
   "name": "@script-studio/dsh-adapter",
-  "version": "0.1.0",
+  "version": "0.1.1-preview.1",
   "private": true,
-  "description": "DeepSeek Harness Bundle adapter for the Script Studio Stage 2 Host Contract",
+  "description": "Script Studio Stage 2 local development preview for DeepSeek Harness",
   "keywords": ["deepseek-harness", "dsh-plugin", "screenwriting", "script-studio"],
   "homepage": "https://github.com/XucroYuri/dsh-script#readme",
   "bugs": { "url": "https://github.com/XucroYuri/dsh-script/issues" },
@@ -28,8 +28,10 @@
     "build": "node scripts/build.mjs",
     "prepack": "node scripts/build.mjs",
     "check": "tsc -p tsconfig.json",
+    "pretest": "pnpm -C ../../packages/script-domain run build && pnpm -C ../../packages/script-contracts run build && pnpm -C ../../packages/script-application run build",
     "test": "vitest run",
     "test:composition": "node tests/composition-smoke.mjs",
+    "test:browser": "node tests/browser-smoke.mjs",
     "pack:audit": "node scripts/pack-audit.mjs",
     "test:package-install": "node tests/package-install-smoke.mjs"
   },
@@ -56,7 +58,9 @@
     "@script-studio/domain": "workspace:*",
     "@types/node": "^24.3.0",
     "@types/react": "^18.3.24",
+    "axe-core": "4.11.1",
     "esbuild": "^0.25.9",
+    "playwright": "1.65.1",
     "typescript": "^5.9.2",
     "vitest": "^3.2.4"
   },

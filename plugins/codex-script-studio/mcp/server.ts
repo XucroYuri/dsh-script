@@ -1,7 +1,7 @@
+import { webcrypto } from 'node:crypto'
 import { CodexScriptStudioAdapter } from '../src/index.ts'
-import { createStage2DevHostFixture, type Stage2DevHostFixture } from '@script-studio/application'
-import { HOST_CONTRACT_VERSION, type HostInvocation, type HostResponseEnvelope } from '@script-studio/contracts/host'
-import { asEpisodeId, asIdempotencyKey, asProjectId, asRequestHash, asSeasonId } from '@script-studio/domain'
+import { createDevHostTools, createStage2DevHostFixture } from '@script-studio/application'
+import { HOST_CONTRACT_VERSION, type HostResponseEnvelope } from '@script-studio/contracts/host'
 
 type JsonRpcId = string | number | null
 type JsonRpcRequest = { jsonrpc: '2.0'; id?: JsonRpcId; method: string; params?: Record<string, unknown> }
@@ -14,30 +14,30 @@ const adapter = new CodexScriptStudioAdapter(fixture.api, {
   adapterVersion: '0.1.0',
 })
 
+const invokeTool = createDevHostTools(adapter, fixture, webcrypto)
 const TOOLS = [
   {
-    name: 'script_studio_capabilities',
-    description: 'Negotiate the Script Studio Host Contract capabilities for this Codex adapter.',
+    name: 'script_studio_capabilities', operation: 'capabilities',
+    description: 'Check which Script Studio operations are available in this local example.',
     inputSchema: { type: 'object', additionalProperties: false, properties: {} },
   },
   {
-    name: 'script_studio_get_project_hierarchy',
-    description: 'Read the Team, IP, Project, Season, and Episode hierarchy for a Script Studio project.',
-    inputSchema: { type: 'object', additionalProperties: false, required: ['projectId'], properties: { projectId: { type: 'string', minLength: 1 } } },
+    name: 'script_studio_get_project_hierarchy', operation: 'get-project-hierarchy',
+    description: 'Read the current local example project and its seasons and episodes. Call with {}.',
+    inputSchema: { type: 'object', additionalProperties: false, properties: { projectId: { type: 'string', minLength: 1 } } },
   },
   {
-    name: 'script_studio_create_season',
-    description: 'Create one episodic Season and its first Episode using an expected Project revision and idempotency key.',
+    name: 'script_studio_create_season', operation: 'create-season',
+    description: 'Add the next season and its first episode to this local example. Call with {} or just the titles the author supplied.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
-      required: ['projectId', 'seasonId', 'title', 'firstEpisodeId', 'firstEpisodeTitle', 'expectedProjectRevision', 'idempotencyKey', 'requestHash'],
       properties: {
+        title: { type: 'string', minLength: 1 },
+        firstEpisodeTitle: { type: 'string', minLength: 1 },
         projectId: { type: 'string', minLength: 1 },
         seasonId: { type: 'string', minLength: 1 },
-        title: { type: 'string', minLength: 1 },
         firstEpisodeId: { type: 'string', minLength: 1 },
-        firstEpisodeTitle: { type: 'string', minLength: 1 },
         expectedProjectRevision: { type: 'integer', minimum: 1 },
         idempotencyKey: { type: 'string', minLength: 1 },
         requestHash: { type: 'string', minLength: 1 },
@@ -45,57 +45,6 @@ const TOOLS = [
     },
   },
 ] as const
-
-function record(value: unknown): Record<string, unknown> {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('arguments must be an object')
-  return value as Record<string, unknown>
-}
-
-function requiredString(args: Record<string, unknown>, key: string): string {
-  const value = args[key]
-  if (typeof value !== 'string' || value.trim().length === 0) throw new Error(`${key} must be a non-empty string`)
-  return value
-}
-
-function expectedRevision(args: Record<string, unknown>): number {
-  const value = args.expectedProjectRevision
-  if (!Number.isSafeInteger(value) || (value as number) < 1) throw new Error('expectedProjectRevision must be a positive integer')
-  return value as number
-}
-
-function invocationFor(name: string, rawArgs: unknown, currentFixture: Stage2DevHostFixture): HostInvocation {
-  const args = record(rawArgs)
-  if (name === 'script_studio_capabilities') return { requestId: `mcp-capabilities-${Date.now()}`, operation: 'capabilities' }
-  const projectId = requiredString(args, 'projectId')
-  if (name === 'script_studio_get_project_hierarchy') {
-    return {
-      requestId: `mcp-hierarchy-${Date.now()}`,
-      operation: 'get-project-hierarchy',
-      actor: currentFixture.actor,
-      payload: { projectId: asProjectId(projectId) },
-    }
-  }
-  if (name !== 'script_studio_create_season') throw new Error(`Unknown Script Studio tool: ${name}`)
-  return {
-    requestId: `mcp-create-season-${Date.now()}`,
-    operation: 'create-season',
-    actor: currentFixture.actor,
-    payload: {
-      projectId: asProjectId(projectId),
-      seasonId: asSeasonId(requiredString(args, 'seasonId')),
-      title: requiredString(args, 'title'),
-      firstEpisodeId: asEpisodeId(requiredString(args, 'firstEpisodeId')),
-      firstEpisodeTitle: requiredString(args, 'firstEpisodeTitle'),
-      expectedProjectRevision: expectedRevision(args),
-      idempotencyKey: asIdempotencyKey(requiredString(args, 'idempotencyKey')),
-      requestHash: asRequestHash(requiredString(args, 'requestHash')),
-    },
-  }
-}
-
-async function invoke(name: string, args: unknown): Promise<HostResponseEnvelope> {
-  return adapter.invoke(invocationFor(name, args, fixture))
-}
 
 function textResult(response: HostResponseEnvelope): { content: [{ type: 'text'; text: string }]; isError?: boolean } {
   return response.ok
@@ -113,12 +62,14 @@ async function handle(request: JsonRpcRequest): Promise<JsonRpcResponse | null> 
       case 'ping':
         return { jsonrpc: '2.0', id: request.id, result: {} }
       case 'tools/list':
-        return { jsonrpc: '2.0', id: request.id, result: { tools: TOOLS } }
+        return { jsonrpc: '2.0', id: request.id, result: { tools: TOOLS.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })) } }
       case 'tools/call': {
         const params = request.params ?? {}
         const name = typeof params.name === 'string' ? params.name : ''
-        if (!TOOLS.some(tool => tool.name === name)) return { jsonrpc: '2.0', id: request.id, error: { code: -32602, message: `Unknown tool: ${name}` } }
-        const response = await invoke(name, params.arguments ?? {})
+        const tool = TOOLS.find(candidate => candidate.name === name)
+        if (!tool) return { jsonrpc: '2.0', id: request.id, error: { code: -32602, message: `Unknown tool: ${name}` } }
+        const args = params.arguments === undefined ? {} : params.arguments
+        const response = await invokeTool(tool.operation, args, JSON.stringify(request.id))
         return { jsonrpc: '2.0', id: request.id, result: textResult(response) }
       }
       default:

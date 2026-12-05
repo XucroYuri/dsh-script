@@ -1,208 +1,272 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode } from 'react'
 import type { ClientContext } from '@deepseek-ai/dsh-client-runtime/client'
 import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client'
-import { HOST_CONTRACT_VERSION, type HostCapabilities, type HostResponseEnvelope } from '@script-studio/contracts/host'
-import type { GetProjectHierarchyResponse } from '@script-studio/contracts/dto'
-import { DEV_HOST as HOST, DEV_ACTOR as ACTOR, DEV_PROJECT_ID as PROJECT_ID } from './dsh-adapter/dev-fixture.js'
+import type { EpisodeDto, GetProjectHierarchyResponse, SeasonDto } from '@script-studio/contracts/dto'
 import { zhCN as t } from './dsh-adapter/locale.js'
-import { HOST_ROUTE } from './dsh-adapter/routes.js'
+import { applyCreatedSeason, invokeStudio, readStudio, seasonCommand, StudioRequestError, type CreateSeason } from './dsh-adapter/studio-request.js'
+import { studioStyle } from './dsh-adapter/studio-style.js'
 
 type FooterProps = PropsRuntime<'sidebar.footer.action'>
 type OverlayProps = PropsRuntime<'shell.overlay'>
+type Studio = Awaited<ReturnType<typeof readStudio>>
+type WriteStatus = { kind: 'idle' | 'pending' | 'uncertain' } | { kind: 'error'; message: string } | { kind: 'success'; seasonId: string; message: string }
+const drawerId = 'script-studio-drawer'
 
-function SidebarEntry({ wide, openStudio }: FooterProps & { openStudio: (trigger: HTMLButtonElement) => void }): ReactNode {
-  return <button
-    type="button"
-    aria-label={t.entry}
-    title={t.entry}
-    onClick={event => openStudio(event.currentTarget)}
-    style={{
-      width: '100%',
-      minHeight: 36,
-      display: 'flex',
-      alignItems: 'center',
-      justifyContent: wide ? 'flex-start' : 'center',
-      gap: 8,
-      padding: wide ? '8px 10px' : 8,
-      border: 0,
-      borderRadius: 6,
-      background: 'transparent',
-      color: 'var(--dsw-alias-label-primary, #24262b)',
-      cursor: 'pointer',
-      font: 'inherit',
-      fontSize: 12,
-    }}
-  >
-    <span aria-hidden="true" style={{ fontSize: 16, lineHeight: 1 }}>▤</span>
-    {wide && <span>{t.entry}</span>}
-  </button>
+function StudioIcon({ close = false }: { close?: boolean }): ReactNode {
+  return <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+    {close ? <path d="m6 6 12 12M18 6 6 18" /> : <><rect x="4.5" y="3.5" width="15" height="17" rx="2" /><path d="M8 8h8m-8 4h8m-8 4h4" /></>}
+  </svg>
 }
 
-function requestEnvelope(invocation: Record<string, unknown>): RequestInit {
-  return {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', accept: 'application/json' },
-    body: JSON.stringify({ contractVersion: HOST_CONTRACT_VERSION, host: HOST, invocation }),
-  }
+const pageSize = 24
+
+function ListControls({ total, limit, label, setLimit }: { total: number; limit: number; label: string; setLimit: (count: number) => void }) {
+  const more = useRef<HTMLButtonElement>(null)
+  if (total <= pageSize) return null
+  const hasMore = limit < total
+  return <div className="script-studio__actions">
+    <button type="button" className="script-studio__button" ref={more} onClick={() => setLimit(hasMore ? limit + pageSize : pageSize)}>{hasMore ? label : t.collapse}</button>
+    {hasMore && limit > pageSize && <button type="button" className="script-studio__button" onClick={() => { more.current?.focus(); setLimit(pageSize) }}>{t.collapse}</button>}
+  </div>
 }
 
-async function invoke(invocation: Record<string, unknown>): Promise<HostResponseEnvelope> {
-  const response = await fetch(HOST_ROUTE, requestEnvelope(invocation))
-  const body = await response.json() as HostResponseEnvelope
-  if (body.contractVersion?.split('.')[0] !== HOST_CONTRACT_VERSION.split('.')[0]) throw new Error('Unsupported contract version.')
-  if (!response.ok && body.ok) throw new Error(`Host request failed with HTTP ${response.status}.`)
-  return body
+function EpisodeList({ episodes, film }: { episodes: readonly EpisodeDto[]; film: boolean }) {
+  const [limit, setLimit] = useState(pageSize)
+  if (!episodes.length) return <p className="script-studio__muted">{t.noEpisodes}</p>
+  return <>
+    <ul className="script-studio__episodes" role="list">{episodes.slice(0, limit).map(episode => <li key={episode.id}>
+      {film ? episode.title : t.structureLabel(episode.position, episode.title, '集')}{episode.status === 'archived' && `　${t.archived}`}
+    </li>)}</ul>
+    <ListControls total={episodes.length} limit={limit} label={t.moreEpisodes} setLimit={setLimit} />
+  </>
 }
 
-function responseError(response: HostResponseEnvelope): never {
-  if (response.ok) throw new Error('Expected a failed Host response.')
-  throw new Error(`${response.error.code}: ${response.error.message}`)
+function SeasonRow({ season, episodes, latest, film, added }: { season: SeasonDto; episodes: readonly EpisodeDto[]; latest: boolean; film: boolean; added: boolean }) {
+  const [expanded, setExpanded] = useState(latest)
+  const id = useId()
+  const multiple = !film && episodes.length > 1
+  const title = t.structureLabel(season.position, season.title, '季') + (season.status === 'archived' ? `　${t.archived}` : '')
+  return <li className={added ? 'script-studio__revealed' : undefined}>
+    {multiple ? <button type="button" className="script-studio__button script-studio__season" aria-expanded={expanded} aria-controls={id} onClick={() => setExpanded(!expanded)}>
+      <strong>{title}</strong><span className="script-studio__muted">{t.episodeCount(episodes.length)}</span>
+    </button> : !film && <strong>{title}</strong>}
+    <div id={id} hidden={multiple && !expanded}>
+      {(!multiple || expanded) && <EpisodeList episodes={episodes} film={film} />}
+    </div>
+  </li>
 }
 
-function hierarchyFrom(response: HostResponseEnvelope): GetProjectHierarchyResponse {
-  if (!response.ok) return responseError(response)
-  if (response.result.operation !== 'get-project-hierarchy') throw new Error('Host returned an unexpected operation.')
-  return response.result.hierarchy
-}
+const ProjectStructure = memo(function ProjectStructure({ hierarchy, addedId }: { hierarchy: GetProjectHierarchyResponse; addedId: string | null }) {
+  const [limit, setLimit] = useState(pageSize)
+  const episodesBySeason = useMemo(() => {
+    const grouped = new Map<string, EpisodeDto[]>()
+    for (const episode of hierarchy.episodes) {
+      const group = grouped.get(episode.seasonId)
+      if (group) group.push(episode)
+      else grouped.set(episode.seasonId, [episode])
+    }
+    for (const group of grouped.values()) group.sort((a, b) => a.position - b.position)
+    return grouped
+  }, [hierarchy.episodes])
+  const seasons = useMemo(() => [...hierarchy.seasons].sort((a, b) => b.position - a.position), [hierarchy.seasons])
+  const film = hierarchy.project.medium === 'feature-film'
+  const headingId = useId()
+  return <section aria-labelledby={headingId}>
+    <h3 id={headingId}>{film ? t.filmScript : t.seasons}</h3>
+    <ol className="script-studio__list" role="list">
+      {seasons.slice(0, limit).map((season, index) => <SeasonRow key={season.id} season={season} episodes={episodesBySeason.get(season.id) ?? []} latest={index === 0} film={film} added={season.id === addedId} />)}
+    </ol>
+    <ListControls total={seasons.length} limit={limit} label={t.earlierSeasons} setLimit={setLimit} />
+  </section>
+})
 
-function CapabilityBadge({ label, enabled }: { label: string; enabled: boolean | undefined }): ReactNode {
-  return <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, color: enabled ? '#236b45' : '#73777f', fontSize: 11 }}>
-    <span aria-hidden="true" style={{ width: 7, height: 7, borderRadius: 99, background: enabled ? '#46a56f' : '#b6bbc3' }} />
-    {label} · {enabled === undefined ? t.unknown : enabled ? t.enabled : t.disabled}
-  </span>
-}
-
-function StudioOverlay({ closeStudio }: OverlayProps & { closeStudio: () => void }): ReactNode {
-  const [hierarchy, setHierarchy] = useState<GetProjectHierarchyResponse | null>(null)
-  const [title, setTitle] = useState(t.season(2))
-  const [episodeTitle, setEpisodeTitle] = useState(t.firstEpisode)
-  const [loading, setLoading] = useState(true)
-  const [busy, setBusy] = useState(false)
-  const [capabilities, setCapabilities] = useState<HostCapabilities | null>(null)
-  const requestGeneration = useRef(0)
-  const pendingWrite = useRef(false)
+function StudioDrawer({ open, close }: { open: boolean; close: (restoreFocus: boolean) => void }): ReactNode {
+  const [studio, setStudio] = useState<Studio | null>(null)
+  const [reading, setReading] = useState(false)
+  const [readError, setReadError] = useState<string | null>(null)
+  const [write, setWrite] = useState<WriteStatus>({ kind: 'idle' })
+  const [seasonTitle, setSeasonTitle] = useState('')
+  const [episodeTitle, setEpisodeTitle] = useState('')
+  const addedId = write.kind === 'success' ? write.seasonId : null
+  const readController = useRef<AbortController | null>(null)
+  const verifiedAt = useRef(-Infinity)
+  const refreshTimer = useRef<number | undefined>(undefined)
+  const writing = useRef(false)
+  const retryCommand = useRef<Omit<CreateSeason, 'requestId'> | null>(null)
   const mounted = useRef(false)
+  const drawer = useRef<HTMLElement>(null)
+  const closeButton = useRef<HTMLButtonElement>(null)
+  const readRetryButton = useRef<HTMLButtonElement>(null)
+  const focusRetry = useRef(false)
   const titleId = useId()
   const descriptionId = useId()
-  const [error, setError] = useState<string | null>(null)
+  const firstEpisodeHintId = useId()
 
-  const loadHierarchy = async () => {
-    const generation = ++requestGeneration.current
-    setLoading(true)
-    setError(null)
-    setHierarchy(null)
-    setCapabilities(null)
+  const confirm = useCallback((season: { id: string; title: string }) => {
+    retryCommand.current = null
+    setSeasonTitle('')
+    setEpisodeTitle('')
+    setWrite({ kind: 'success', seasonId: season.id, message: t.added(season.title) })
+  }, [])
+
+  const refresh = useCallback(async () => {
+    if (readController.current || writing.current) return
+    const controller = new AbortController()
+    readController.current = controller
+    setReading(true)
+    setReadError(null)
     try {
-      const negotiated = await invoke({ requestId: `dsh-ui-capabilities-${Date.now()}`, operation: 'capabilities' })
-      if (!negotiated.ok) return responseError(negotiated)
-      if (negotiated.result.operation !== 'capabilities') throw new Error('Unexpected operation.')
-      const received = negotiated.result.capabilities
-      if (!received || typeof received !== 'object') throw new Error('Invalid capabilities.')
-      const available = Object.fromEntries(Object.keys(t.capabilities).map(key => [key, received[key as keyof HostCapabilities] === true])) as unknown as HostCapabilities
-      let loaded: GetProjectHierarchyResponse | null = null
-      if (available.hierarchyRead === true) {
-        loaded = hierarchyFrom(await invoke({ requestId: `dsh-ui-read-${Date.now()}`, operation: 'get-project-hierarchy', actor: ACTOR, payload: { projectId: PROJECT_ID } }))
+      const next = await readStudio(controller.signal)
+      if (!controller.signal.aborted) {
+        setStudio(next)
+        verifiedAt.current = performance.now()
+        const pending = retryCommand.current?.payload
+        const season = pending && next.hierarchy?.seasons.find(row => row.id === pending.seasonId && row.title === pending.title)
+        if (pending && season && next.hierarchy?.episodes.some(row => row.id === pending.firstEpisodeId && row.seasonId === season.id && row.title === pending.firstEpisodeTitle)) {
+          confirm(season)
+        } else {
+          setWrite(previous => previous.kind === 'success' && !next.hierarchy?.seasons.some(row => row.id === previous.seasonId) ? { kind: 'idle' } : previous)
+        }
       }
-      if (generation !== requestGeneration.current) return
-      setCapabilities(available)
-      setHierarchy(loaded)
-    } catch {
-      if (generation === requestGeneration.current) setError(t.error)
+    } catch (cause) {
+      if (!controller.signal.aborted) {
+        verifiedAt.current = -Infinity
+        if (cause instanceof StudioRequestError) setStudio(null)
+        setReadError(cause instanceof StudioRequestError && cause.code === 'incompatible' ? t.versionError : t.readError)
+      }
     } finally {
-      if (generation === requestGeneration.current) setLoading(false)
+      if (readController.current === controller) {
+        readController.current = null
+        setReading(false)
+      }
     }
-  }
+  }, [confirm])
 
   useEffect(() => {
     mounted.current = true
-    void loadHierarchy()
-    return () => { mounted.current = false; requestGeneration.current++ }
-  }, [])
-
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !event.defaultPrevented) {
-        event.preventDefault()
-        closeStudio()
-      }
+    return () => {
+      mounted.current = false
+      readController.current?.abort()
+      readController.current = null
     }
-    document.addEventListener('keydown', onKey)
-    return () => { document.removeEventListener('keydown', onKey) }
-  }, [closeStudio])
+  }, [])
+  useEffect(() => {
+    if (!open || writing.current) return
+    // Reversing a just-opened drawer can reuse the confirmed read. A stable reopen still revalidates.
+    const remaining = 1500 - (performance.now() - verifiedAt.current)
+    if (!retryCommand.current && remaining > 0) {
+      refreshTimer.current = window.setTimeout(() => { void refresh() }, remaining)
+      return () => window.clearTimeout(refreshTimer.current)
+    }
+    void refresh()
+  }, [open, refresh])
+  useLayoutEffect(() => { if (open) closeButton.current?.focus({ preventScroll: true }) }, [open])
+  useLayoutEffect(() => {
+    if (readError && open && focusRetry.current) readRetryButton.current?.focus({ preventScroll: true })
+    focusRetry.current = false
+  }, [open, readError])
 
-  const createSeason = async () => {
-    if (pendingWrite.current || loading || error || capabilities?.commandCreateSeason !== true || !hierarchy || !title.trim() || !episodeTitle.trim()) return
-    pendingWrite.current = true
-    setBusy(true)
+  const hierarchy = studio?.hierarchy
+  const isPending = write.kind === 'pending'
+  const isUncertain = write.kind === 'uncertain'
+  const closeDrawer = () => close(drawer.current?.contains(document.activeElement) === true)
+  const retryRead = () => {
+    if (readRetryButton.current === document.activeElement) closeButton.current?.focus({ preventScroll: true })
+    void refresh()
+  }
+  const addSeason = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    if (writing.current || readController.current || readError || !studio?.canCreate || !hierarchy) return
+    const nextSeason = hierarchy.seasons.length + 1
+    const form = event.currentTarget
+    const command = retryCommand.current ?? seasonCommand(hierarchy, seasonTitle.trim() || t.season(nextSeason), episodeTitle.trim() || t.firstEpisode)
+    retryCommand.current = command
+    const wasRetry = write.kind === 'uncertain'
+    window.clearTimeout(refreshTimer.current)
+    writing.current = true
+    setWrite({ kind: 'pending' })
+    let refreshAfterWrite = false
     try {
-      const key = `dsh-ui-season-${hierarchy.seasons.length + 1}`
-      const response = await invoke({
-        requestId: `dsh-ui-create-${Date.now()}`,
-        operation: 'create-season',
-        actor: ACTOR,
-        payload: {
-          projectId: PROJECT_ID,
-          seasonId: `season-${hierarchy.seasons.length + 1}`,
-          title,
-          firstEpisodeId: `episode-${hierarchy.episodes.length + 1}`,
-          firstEpisodeTitle: episodeTitle,
-          expectedProjectRevision: hierarchy.project.revision,
-          idempotencyKey: key,
-          requestHash: key,
-        },
-      })
-      if (!response.ok) return responseError(response)
+      const result = await invokeStudio(command)
       if (!mounted.current) return
-      if (response.result.operation !== 'create-season') throw new Error('Unexpected operation.')
-      await loadHierarchy()
-      setTitle(t.season(hierarchy.seasons.length + 2))
-      setEpisodeTitle(t.firstEpisode)
-    } catch {
-      if (mounted.current) setError(t.error)
+      const updated = applyCreatedSeason(hierarchy, result, command)
+      if (updated) setStudio({ ...studio, hierarchy: updated })
+      refreshAfterWrite = wasRetry || !updated
+      confirm(result.season)
+    } catch (cause) {
+      if (!mounted.current) return
+      if (!(cause instanceof StudioRequestError)) {
+        setWrite({ kind: 'uncertain' })
+      } else {
+        retryCommand.current = null
+        if (cause.code === 'incompatible') {
+          focusRetry.current = form.contains(document.activeElement)
+          verifiedAt.current = -Infinity
+          setStudio(null)
+          setWrite({ kind: 'idle' })
+          setReadError(t.versionError)
+        } else {
+          refreshAfterWrite = ['revision-conflict', 'invalid-state', 'forbidden'].includes(cause.code)
+          setWrite({ kind: 'error', message: cause.code === 'revision-conflict' ? t.addConflict : t.addError })
+        }
+      }
     } finally {
-      pendingWrite.current = false
-      if (mounted.current) setBusy(false)
+      writing.current = false
+      if (mounted.current && refreshAfterWrite) void refresh()
     }
   }
 
-  return <div style={{ position: 'fixed', inset: 0, zIndex: 100, pointerEvents: 'none' }}>
-    <section role="dialog" aria-labelledby={titleId} aria-describedby={descriptionId} aria-busy={loading || busy} style={{ position: 'absolute', insetBlock: 0, right: 0, boxSizing: 'border-box', width: 'min(440px, 100%)', overflow: 'auto', overflowWrap: 'anywhere', pointerEvents: 'auto', background: 'var(--dsw-alias-bg-base, #fff)', color: 'var(--dsw-alias-label-primary, #24262b)', boxShadow: '-4px 0 24px rgba(0, 0, 0, .14)' }}>
-      <header style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 16, padding: '20px 22px 14px', borderBottom: '1px solid var(--dsw-alias-border-secondary, #e4e7eb)' }}>
-        <div>
-          <h1 id={titleId} style={{ margin: 0, fontSize: 18 }}>{t.title}</h1>
-          <p id={descriptionId} style={{ margin: '6px 0 0', color: 'var(--dsw-alias-label-secondary, #73777f)', fontSize: 12 }}>{t.description}</p>
-        </div>
-        <button type="button" aria-label={t.close} onClick={closeStudio} style={{ border: 0, background: 'transparent', color: 'inherit', cursor: 'pointer', fontSize: 22, lineHeight: 1 }}>×</button>
+  const nextSeason = (hierarchy?.seasons.length ?? 0) + 1
+  const busy = reading || isPending
+  const status = isUncertain ? t.addUnconfirmed : write.kind === 'success' || write.kind === 'error' ? write.message : ''
+  return <div data-script-studio className="script-studio__layer">
+    <style>{studioStyle}</style>
+    <section ref={drawer} id={drawerId} role="dialog" aria-labelledby={titleId} aria-describedby={descriptionId}
+      aria-hidden={!open || undefined} {...(!open && { inert: '' })} data-open={open} className="script-studio__drawer"
+      onKeyDown={event => {
+        if (event.key !== 'Escape' || event.defaultPrevented || event.nativeEvent.isComposing) return
+        event.preventDefault()
+        event.stopPropagation()
+        closeDrawer()
+      }}>
+      <header className="script-studio__header">
+        <div><h1 id={titleId}>{t.entry}</h1><p id={descriptionId}>{t.description}</p></div>
+        <button type="button" ref={closeButton} className="script-studio__button script-studio__close" aria-label={t.close} onClick={closeDrawer}><StudioIcon close /></button>
       </header>
-      <section style={{ display: 'flex', flexWrap: 'wrap', gap: 12, padding: '12px 22px', background: 'var(--dsw-alias-bg-layer-1, #f7f8fa)' }}>
-        {(Object.keys(t.capabilities) as (keyof HostCapabilities)[]).map(key => <CapabilityBadge key={key} label={t.capabilities[key]} enabled={capabilities?.[key]} />)}
-      </section>
-      <section style={{ padding: 22 }}>
-        <p role="status">{busy ? t.busy : loading ? t.loading : error ? null : t.ready}</p>
-        {!loading && !error && capabilities?.hierarchyRead !== true && <p>{t.unavailable}</p>}
-        {error && <div role="alert" style={{ marginBottom: 14, padding: 10, borderRadius: 7, background: '#fff2f0', color: '#a2382d', fontSize: 12 }}>{error} <button type="button" disabled={loading || busy} onClick={() => { void loadHierarchy() }}>{t.retry}</button></div>}
+      <div className="script-studio__body">
+        {readError && <div role="alert" className="script-studio__settings">
+          <p>{readError}</p>
+          <button type="button" ref={readRetryButton} className="script-studio__button script-studio__retry" onClick={retryRead}>{t.retry}</button>
+        </div>}
+        {!readError && reading && !hierarchy && <p role="status" className="script-studio__status">{t.loading}</p>}
+        {!reading && !readError && studio && !hierarchy && <p role="status">{t.unavailable}</p>}
         {hierarchy && <>
-          <div style={{ display: 'grid', gap: 5, marginBottom: 20, fontSize: 13 }}>
-            <strong>{hierarchy.project.title}</strong>
-            <span style={{ color: 'var(--dsw-alias-label-secondary, #73777f)', fontSize: 12 }}>{hierarchy.team.name} / {hierarchy.ip.name} · {hierarchy.project.medium === 'episodic' ? t.episodic : t.film} · {t.revision} {hierarchy.project.revision}</span>
+          <div className="script-studio__project">
+            <p className="script-studio__muted">{hierarchy.team.name} / {hierarchy.ip.name}</p>
+            <h2 className={addedId === null ? 'script-studio__revealed' : undefined}>{hierarchy.project.title}</h2>
+            <p className="script-studio__muted">{hierarchy.project.medium === 'episodic' ? t.episodic : t.film}{!studio.canCreate && hierarchy.project.medium === 'episodic' && ` · ${t.readOnly}`}</p>
           </div>
-          <div style={{ display: 'grid', gap: 9 }}>
-            {hierarchy.seasons.map(season => <div key={season.id} style={{ padding: 12, border: '1px solid var(--dsw-alias-border-secondary, #e4e7eb)', borderRadius: 8 }}>
-              <strong style={{ fontSize: 13 }}>{t.seasonLabel(season.position, season.title)}</strong>
-              <div style={{ marginTop: 6, color: 'var(--dsw-alias-label-secondary, #73777f)', fontSize: 12 }}>{hierarchy.episodes.filter(episode => episode.seasonId === season.id).map(episode => t.episodeLabel(episode.position, episode.title)).join('；') || t.noEpisodes}</div>
-            </div>)}
-          </div>
-          {capabilities?.commandCreateSeason === true ? <form onSubmit={event => { event.preventDefault(); void createSeason() }} style={{ display: 'grid', gap: 9, marginTop: 20, paddingTop: 18, borderTop: '1px solid var(--dsw-alias-border-secondary, #e4e7eb)' }}>
-            <strong style={{ fontSize: 13 }}>{t.createHeading}</strong>
-            <label style={{ display: 'grid', gap: 5, fontSize: 11 }}>{t.seasonTitle}<input disabled={busy || loading} value={title} onChange={event => setTitle(event.target.value)} style={{ minHeight: 32, padding: '0 8px', border: '1px solid #d8dce2', borderRadius: 6, font: 'inherit' }} /></label>
-            <label style={{ display: 'grid', gap: 5, fontSize: 11 }}>{t.episodeTitle}<input disabled={busy || loading} value={episodeTitle} onChange={event => setEpisodeTitle(event.target.value)} style={{ minHeight: 32, padding: '0 8px', border: '1px solid #d8dce2', borderRadius: 6, font: 'inherit' }} /></label>
-            <button type="submit" disabled={busy || loading || !!error || !title.trim() || !episodeTitle.trim()} style={{ justifySelf: 'start', minHeight: 34, padding: '0 13px', border: 0, borderRadius: 6, background: '#356dcc', color: '#fff', cursor: busy ? 'wait' : 'pointer', font: 'inherit', fontSize: 12 }}>{busy ? t.busy : t.create}</button>
-          </form> : <p>{t.capabilities.commandCreateSeason}：{t.unavailable}</p>}
+          {studio.canCreate && <form onSubmit={addSeason} className="script-studio__settings" aria-busy={isPending}>
+            <div className="script-studio__actions">
+              <button type="submit" className="script-studio__button script-studio__primary" aria-describedby={firstEpisodeHintId} aria-disabled={busy || !!readError}>
+                {isPending ? t.adding : reading ? t.refreshing : isUncertain ? t.retryAdd : t.add(nextSeason)}
+              </button>
+              <p id={firstEpisodeHintId} className="script-studio__muted">{t.firstEpisodeHint}</p>
+            </div>
+            <details className="script-studio__titles">
+              <summary>{t.customTitles}</summary>
+              <div className="script-studio__title-fields script-studio__revealed">
+                <label>{t.seasonTitle}<input name="seasonTitle" value={seasonTitle} onChange={event => setSeasonTitle(event.target.value)} autoComplete="off" placeholder={t.season(nextSeason)} readOnly={isPending || isUncertain} /></label>
+                <label>{t.episodeTitle}<input name="episodeTitle" value={episodeTitle} onChange={event => setEpisodeTitle(event.target.value)} autoComplete="off" placeholder={t.firstEpisode} readOnly={isPending || isUncertain} /></label>
+              </div>
+            </details>
+          </form>}
+          <p role="status" className="script-studio__status" data-error={write.kind === 'error' || isUncertain}>{status}</p>
+          <ProjectStructure hierarchy={hierarchy} addedId={addedId} />
         </>}
-      </section>
-      <footer style={{ padding: '12px 22px 16px', borderTop: '1px solid var(--dsw-alias-border-secondary, #e4e7eb)', color: 'var(--dsw-alias-label-tertiary, #969ba4)', fontSize: 11 }}>{t.footer}</footer>
+      </div>
     </section>
   </div>
 }
@@ -210,25 +274,33 @@ function StudioOverlay({ closeStudio }: OverlayProps & { closeStudio: () => void
 export const inject = ['slots']
 
 export function apply(ctx: ClientContext): void {
+  let open = false
   let trigger: HTMLButtonElement | undefined
-  const state = { open: false }
   const listeners = new Set<() => void>()
-  const notify = () => { for (const listener of listeners) listener() }
-  const openStudio = (button: HTMLButtonElement) => { trigger = button; state.open = true; notify() }
-  const closeStudio = () => {
-    state.open = false
-    notify()
-    if (trigger?.isConnected) trigger.focus()
+  const subscribe = (listener: () => void) => { listeners.add(listener); return () => { listeners.delete(listener) } }
+  const visible = () => open
+  const setOpen = (value: boolean) => { open = value; listeners.forEach(listener => listener()) }
+  const close = (restoreFocus: boolean) => {
+    if (restoreFocus && trigger?.isConnected) trigger.focus({ preventScroll: true })
+    setOpen(false)
   }
-  function Gate(props: OverlayProps): ReactNode {
-    const [, render] = useState(0)
-    useEffect(() => {
-      const listener = () => { render(value => value + 1) }
-      listeners.add(listener)
-      return () => { listeners.delete(listener) }
-    }, [])
-    return state.open ? <StudioOverlay {...props} closeStudio={closeStudio} /> : null
+
+  function SidebarEntry({ wide }: FooterProps): ReactNode {
+    const expanded = useSyncExternalStore(subscribe, visible)
+    return <button type="button" data-script-studio data-wide={wide} className="script-studio__button script-studio__entry"
+      aria-label={t.entry} aria-expanded={expanded} aria-controls={drawerId} title={wide ? undefined : t.entry}
+      onClick={event => {
+        trigger = event.currentTarget
+        if (open) close(true)
+        else setOpen(true)
+      }}>
+      <StudioIcon />{wide && <span>{t.entry}</span>}
+    </button>
   }
-  ctx.effect(() => ctx.slots.register({ name: 'sidebar.footer.action', id: 'script-studio', order: -20, inject: () => ({ openStudio }) }, SidebarEntry), 'script-studio: sidebar entry')
-  ctx.effect(() => ctx.slots.register({ name: 'shell.overlay', id: 'script-studio', order: 20, inject: () => ({}) }, Gate), 'script-studio: workspace overlay')
+  function Overlay(_props: OverlayProps): ReactNode {
+    const expanded = useSyncExternalStore(subscribe, visible)
+    return <StudioDrawer open={expanded} close={close} />
+  }
+  ctx.effect(() => ctx.slots.register({ name: 'sidebar.footer.action', id: 'script-studio', order: -20, inject: () => ({}) }, SidebarEntry), 'script-studio: sidebar entry')
+  ctx.effect(() => ctx.slots.register({ name: 'shell.overlay', id: 'script-studio', order: 20, inject: () => ({}) }, Overlay), 'script-studio: workspace overlay')
 }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type MutableRefObject, type ReactNode } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type MutableRefObject, type ReactNode } from 'react'
 import type { ClientContext, IWorkspaces } from '@deepseek-ai/dsh-client-runtime/client'
 import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
@@ -7,7 +7,7 @@ import {
   Button, StateDot, Tooltip, IconArchiveOutline20, IconBranchOutline16, IconCheckOutline16,
   IconChevronLeftOutline14, IconChevronRightOutline14, IconCloseOutline16, IconDataOutline16, IconEditOutline16, IconFolderClose16, IconFolderOpen16, IconFolderOpenOutline16,
   IconCopyOutline16, IconListPenOutline16, IconPauseOutline16, IconPlayOutline16, IconPlusOutline16, IconRefreshOutline16,
-  IconSendOutline14, IconSettingsOutline16, IconStopFill16, IconThinkOutline16, IconUserOutline16, IconWarningOutline16,
+  IconSendOutline14, IconStopFill16, IconThinkOutline16, IconUserOutline16, IconWarningOutline16,
   writeClipboard,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { ChapterDetail, EntityRelationship, EntityRelationshipEvidence, FoundationGenerationRun, FoundationPlannerAnswer, FoundationPlannerQuestion, GenerationSources, GenerationTelemetry, HistoricalKnowledgeScope, KnowledgeWorkspace, LibraryOverview, ManuscriptVersion, ModelRun, Project, ProjectFoundationKind, ProjectFoundationWorkspace, ProjectTree, RelationshipCandidate, RelationshipCandidateBatchResult, RelationshipCategory, RelationshipExtractionRun, RelationshipFactLayer, RelationshipGraph, RelationshipListPage, RelationshipMode, StoryEntity, StudioOverview, StudioProjectSummary, WorkflowRun, WorkspaceSnapshot, WritingStylePreset, WritingStyleProfile } from '../domain/model.js'
@@ -22,6 +22,7 @@ import { ChapterBatchesPanel } from './client-batches.js'
 import { MemoryBrowserPanel } from './client-memory.js'
 import { EntityRelationshipsPanel, type RelationshipCandidateReviewRequest, type RelationshipQueryState } from './client-relationships.js'
 import { ProjectStatisticsPanel } from './client-statistics.js'
+import { acquireAction, clientMotionStyles, pollAfter } from './client-interaction.js'
 import type { EntityRelationship as RelationshipPanelEdge, EntityRelationshipCandidate as RelationshipPanelCandidate, RelationshipEntityNode } from '../domain/entity-relationships.js'
 
 type FooterProps = PropsRuntime<'sidebar.footer.action'>
@@ -60,6 +61,9 @@ type ChapterRecoveryDraft = {
   content: string
   savedAt: string
 }
+type ChapterSaveConflict =
+  | { status: 'loading' | 'unavailable' }
+  | { status: 'ready'; revision: number; content: string }
 type ImportCandidate = {
   format: 'markdown' | 'txt' | 'snapshot'
   sourceName: string
@@ -83,10 +87,12 @@ function readChapterRecoveryDraft(chapterId: string): ChapterRecoveryDraft | nul
     return { schemaVersion: 1, chapterId, baseVersionId: typeof value.baseVersionId === 'string' ? value.baseVersionId : null, baseRevision: typeof value.baseRevision === 'number' ? value.baseRevision : 0, content: value.content, savedAt: value.savedAt }
   } catch { return null }
 }
-function writeChapterRecoveryDraft(chapterId: string, baseVersionId: string | null, baseRevision: number, content: string): void {
-  if (content.length > MAX_LOCAL_RECOVERY_DRAFT_CHARACTERS) return
-  try { window.localStorage.setItem(chapterRecoveryStorageKey(chapterId), JSON.stringify({ schemaVersion: 1, chapterId, baseVersionId, baseRevision, content, savedAt: new Date().toISOString() } satisfies ChapterRecoveryDraft)) }
-  catch { /* SQLite autosave remains authoritative when browser storage is unavailable. */ }
+function writeChapterRecoveryDraft(chapterId: string, baseVersionId: string | null, baseRevision: number, content: string): boolean {
+  if (content.length > MAX_LOCAL_RECOVERY_DRAFT_CHARACTERS) return false
+  try {
+    window.localStorage.setItem(chapterRecoveryStorageKey(chapterId), JSON.stringify({ schemaVersion: 1, chapterId, baseVersionId, baseRevision, content, savedAt: new Date().toISOString() } satisfies ChapterRecoveryDraft))
+    return true
+  } catch { return false }
 }
 function clearChapterRecoveryDraft(chapterId: string, expectedContent?: string): void {
   try {
@@ -209,7 +215,7 @@ function StudioOverlay({ closeStudio, sessionId, workspaces }: OverlayProps & { 
       setOverview(nextOverview); setWorkspace(nextWorkspace); setError(null)
       setActiveProjectId(preferredProjectId)
     } catch (cause) { if (requestId === refreshRequestRef.current && selectionVersion === workspaceRequestRef.current && !workspaceSelectionPendingRef.current) setError(cause instanceof Error ? cause.message : String(cause)) }
-    finally { if (!quiet && requestId === refreshRequestRef.current) setLoading(false) }
+    finally { if (requestId === refreshRequestRef.current) setLoading(false) }
   }, [sessionId])
 
   useEffect(() => { void refresh() }, [refresh])
@@ -222,8 +228,7 @@ function StudioOverlay({ closeStudio, sessionId, workspaces }: OverlayProps & { 
   useEffect(() => {
     const hasLiveRuns = overview && [...overview.activeRuns, ...overview.waitingApprovalRuns].length > 0
     if (!hasLiveRuns) return
-    const timer = window.setInterval(() => { void refresh(true) }, 900)
-    return () => { window.clearInterval(timer) }
+    return pollAfter(900, () => refresh(true))
   }, [overview?.activeRuns.length, overview?.waitingApprovalRuns.length, refresh])
 
   const openProject = useCallback(async (projectId: string, chapterId: string | null = null) => {
@@ -338,7 +343,7 @@ function StudioOverlay({ closeStudio, sessionId, workspaces }: OverlayProps & { 
     {importOpen && <ImportProjectDialog mobile={mobile} close={() => { setImportOpen(false) }} imported={finishImport} />}
     {surface === 'library' ? <ProjectLibraryView library={library} overview={overview} loading={libraryLoading} error={libraryError} mobile={mobile} createProject={() => { setImportOpen(false); setCreatingProject(true) }} openImport={() => { setCreatingProject(false); setImportOpen(true) }} openProject={openProject} archiveProject={archiveProject} restoreProject={restoreProject} retry={loadLibrary} /> : loading && !overview ? <div style={centered}>正在载入小说项目…</div> : overview?.projects.length === 0 && !workspace?.selectedProject ?
       <EmptyProjectWorkspace error={error} mobile={mobile} createProject={() => { setImportOpen(false); setCreatingProject(true) }} openImport={() => { setCreatingProject(false); setImportOpen(true) }} /> :
-      activeProjectId && overview && workspace ? <ProjectWorkspace projectId={activeProjectId} overview={overview} workspace={workspace} narrow={narrow} mobile={mobile} error={error} openProject={openProject} refresh={refresh} registerBeforeLeaveFlush={registerBeforeLeaveFlush} /> :
+      activeProjectId && overview && workspace ? <ProjectWorkspace key={activeProjectId} projectId={activeProjectId} overview={overview} workspace={workspace} narrow={narrow} mobile={mobile} error={error} openProject={openProject} refresh={refresh} registerBeforeLeaveFlush={registerBeforeLeaveFlush} /> :
       <div style={centered}>{error ?? '正在进入项目工作台…'}</div>}
   </section>
 }
@@ -503,13 +508,17 @@ function ProjectWorkspace({ projectId, overview, workspace, narrow, mobile, erro
   const tree = workspace.selectedProjectId === projectId ? workspace.selectedProject : null
   const summary = overview.projects.find(item => item.project.id === projectId) ?? (tree ? readOnlyProjectSummary(tree) : null)
   const readOnly = summary?.project.status === 'archived'
-  const [showTree, setShowTree] = useState(!mobile)
+  const [mobileTree, setMobileTree] = useState<'unopened' | 'open' | 'closed'>('unopened')
+  const treeTrigger = useRef<HTMLButtonElement | null>(null)
+  const showTree = !mobile || mobileTree === 'open'
+  const closeTree = () => {
+    if (!mobile) return
+    treeTrigger.current?.focus({ preventScroll: true })
+    setMobileTree('closed')
+  }
   const [section, setSection] = useState<ProjectSection>(workspace.selectedChapter ? 'chapter' : readOnly ? 'memory' : 'overview')
   const creatingChapterRef = useRef(false)
-  useEffect(() => {
-    if (mobile) setShowTree(false)
-    else setShowTree(true)
-  }, [mobile])
+  useEffect(() => { if (!mobile) setMobileTree('unopened') }, [mobile])
   const selectedChapter = workspace.selectedProjectId === projectId ? workspace.selectedChapter : null
   const projectChapters = workspace.selectedProjectId === projectId && workspace.selectedProject
     ? workspace.selectedProject.books.flatMap(book => book.volumes.flatMap(volume => volume.chapters))
@@ -519,17 +528,19 @@ function ProjectWorkspace({ projectId, overview, workspace, narrow, mobile, erro
   if (!summary) return <div style={centered}>项目不存在或暂时无法打开。</div>
   const projectRuns = [...overview.waitingApprovalRuns, ...overview.activeRuns, ...overview.failedRuns, ...overview.recentRuns].filter(run => run.projectId === projectId)
   const createChapter = async () => {
-    if (readOnly || creatingChapterRef.current || !await openProject(projectId, workspace.selectedChapterId)) return
-    creatingChapterRef.current = true
+    if (readOnly) return
+    const release = acquireAction(creatingChapterRef)
+    if (!release) return
     try {
+      if (!await openProject(projectId, workspace.selectedChapterId)) return
       const chapter = await api<ChapterDetail>(`/projects/${encodeURIComponent(projectId)}/chapters`, { method: 'POST', body: '{}' })
       await refresh(true); await openProject(projectId, chapter.id)
-    } finally { creatingChapterRef.current = false }
+    } finally { release() }
   }
   return <main style={{ minHeight: 0, position: 'relative', display: 'grid', gridTemplateColumns: mobile ? '1fr' : narrow ? '232px minmax(0,1fr)' : '250px minmax(0,1fr)', background: color.bg }}>
-    {mobile && <div style={{ position: 'absolute', zIndex: 5, top: 0, left: 0, right: 0, height: 52, boxSizing: 'border-box', display: 'flex', alignItems: 'center', padding: '8px', borderBottom: `1px solid ${color.borderSoft}`, background: color.module, pointerEvents: 'none' }}><Button size="sm" variant="outline" aria-expanded={showTree} aria-label={showTree ? '关闭项目结构' : '打开项目结构'} style={{ pointerEvents: 'auto' }} icon={<IconFolderClose16 size={16} />} onClick={() => { setShowTree(value => !value) }}>结构</Button></div>}
-    {showTree && <ProjectTree summary={summary} workspace={workspace} section={section} mobile={mobile} readOnly={readOnly} selectSection={next => { if (next === 'chapter') { setSection(next); if (mobile) setShowTree(false); return }; void (async () => { if (!await openProject(projectId, null)) return; setSection(next); if (mobile) setShowTree(false) })() }} selectChapter={chapterId => openProject(projectId, chapterId)} createChapter={createChapter} close={() => { if (mobile) setShowTree(false) }} />}
-    <section style={{ minWidth: 0, minHeight: 0, overflow: 'hidden', gridColumn: mobile ? '1' : undefined }}>{section === 'chapter' ? selectedChapter ? <ChapterEditor chapter={selectedChapter} projectRuns={projectRuns} readOnly={readOnly} refresh={refresh} registerBeforeLeaveFlush={registerBeforeLeaveFlush} /> : <ProjectOverview summary={summary} runs={projectRuns} openChapter={chapterId => openProject(projectId, chapterId)} createChapter={createChapter} mobile={mobile} /> : section === 'overview' ? <ProjectOverview summary={summary} runs={projectRuns} openChapter={chapterId => openProject(projectId, chapterId)} createChapter={createChapter} mobile={mobile} /> : section === 'batches' ? <ChapterBatchesPanel projectId={projectId} projectRevision={summary.project.revision} chapters={projectChapters} archived={summary.project.status === 'archived'} narrow={narrow} request={api} onProjectChanged={() => refresh(true)} onOpenPreparation={() => { setSection('overview') }} onOpenRelationships={() => { setSection('relationships') }} onCreateChapter={createChapter} onOpenChapter={async chapterId => { await openProject(projectId, chapterId) }} /> : section === 'memory' ? <MemoryBrowserPanel projectId={projectId} projectRevision={summary.project.revision} archived={summary.project.status === 'archived'} narrow={narrow} request={api} onProjectChanged={() => refresh(true)} /> : section === 'relationships' ? <EntityRelationshipsWorkspace project={summary.project} narrow={narrow} refreshProject={() => refresh(true)} /> : section === 'statistics' ? <ProjectStatisticsPanel projectId={projectId} projectTitle={summary.project.title} narrow={narrow} request={api} onOpenChapter={async chapterId => { await openProject(projectId, chapterId) }} /> : <KnowledgeView projectId={projectId} section={section} mobile={mobile} readOnly={readOnly} />}{error && <ErrorNotice message={error} />}</section>
+    {mobile && <div style={{ position: 'absolute', zIndex: 5, top: 0, left: 0, right: 0, height: 52, boxSizing: 'border-box', display: 'flex', alignItems: 'center', padding: '8px', borderBottom: `1px solid ${color.borderSoft}`, background: color.module, pointerEvents: 'none' }}><Button size="sm" variant="outline" aria-expanded={showTree} aria-controls="novel-project-tree" aria-haspopup="dialog" aria-label={showTree ? '关闭项目结构' : '打开项目结构'} data-novel-feedback style={{ pointerEvents: 'auto' }} icon={<IconFolderClose16 size={16} />} onClick={event => { treeTrigger.current = event.currentTarget; if (showTree) closeTree(); else setMobileTree('open') }}>结构</Button></div>}
+    <ProjectTree summary={summary} workspace={workspace} section={section} mobile={mobile} open={showTree} renderItems={!mobile || mobileTree !== 'unopened'} readOnly={readOnly} selectSection={next => { if (next === 'chapter') { setSection(next); closeTree(); return }; void (async () => { if (!await openProject(projectId, null)) return; setSection(next); closeTree() })() }} selectChapter={chapterId => openProject(projectId, chapterId)} createChapter={createChapter} close={closeTree} />
+    <section style={{ minWidth: 0, minHeight: 0, overflow: 'hidden', gridColumn: mobile ? '1' : undefined }}>{section === 'chapter' ? selectedChapter ? <ChapterEditor key={selectedChapter.id} chapter={selectedChapter} projectRuns={projectRuns} readOnly={readOnly} refresh={refresh} registerBeforeLeaveFlush={registerBeforeLeaveFlush} /> : <ProjectOverview summary={summary} runs={projectRuns} openChapter={chapterId => openProject(projectId, chapterId)} createChapter={createChapter} mobile={mobile} /> : section === 'overview' ? <ProjectOverview summary={summary} runs={projectRuns} openChapter={chapterId => openProject(projectId, chapterId)} createChapter={createChapter} mobile={mobile} /> : section === 'batches' ? <ChapterBatchesPanel projectId={projectId} projectRevision={summary.project.revision} chapters={projectChapters} archived={summary.project.status === 'archived'} narrow={narrow} request={api} onProjectChanged={() => refresh(true)} onOpenPreparation={() => { setSection('overview') }} onOpenRelationships={() => { setSection('relationships') }} onCreateChapter={createChapter} onOpenChapter={async chapterId => { await openProject(projectId, chapterId) }} /> : section === 'memory' ? <MemoryBrowserPanel projectId={projectId} projectRevision={summary.project.revision} archived={summary.project.status === 'archived'} narrow={narrow} request={api} onProjectChanged={() => refresh(true)} /> : section === 'relationships' ? <EntityRelationshipsWorkspace project={summary.project} narrow={narrow} refreshProject={() => refresh(true)} /> : section === 'statistics' ? <ProjectStatisticsPanel projectId={projectId} projectTitle={summary.project.title} narrow={narrow} request={api} onOpenChapter={async chapterId => { await openProject(projectId, chapterId) }} /> : <KnowledgeView projectId={projectId} section={section} mobile={mobile} readOnly={readOnly} />}{error && <ErrorNotice message={error} />}</section>
   </main>
 }
 
@@ -539,15 +550,17 @@ function readOnlyProjectSummary(tree: ProjectTree): StudioProjectSummary {
   return { project: tree.project, bookCount: tree.books.length, volumeCount: volumes.length, chapterCount: chapters.length, approvedChapterCount: chapters.filter(chapter => chapter.status === 'approved').length, latestWorkflow: null, activeWorkflowCount: 0, waitingApprovalCount: 0 }
 }
 
-function ProjectTree({ summary, workspace, section, mobile, readOnly, selectSection, selectChapter, createChapter, close }: { summary: StudioProjectSummary; workspace: WorkspaceSnapshot; section: ProjectSection; mobile: boolean; readOnly: boolean; selectSection: (section: ProjectSection) => void; selectChapter: (id: string | null) => Promise<boolean>; createChapter: () => Promise<void>; close: () => void }) {
+function ProjectTree({ summary, workspace, section, mobile, open, renderItems, readOnly, selectSection, selectChapter, createChapter, close }: { summary: StudioProjectSummary; workspace: WorkspaceSnapshot; section: ProjectSection; mobile: boolean; open: boolean; renderItems: boolean; readOnly: boolean; selectSection: (section: ProjectSection) => void; selectChapter: (id: string | null) => Promise<boolean>; createChapter: () => Promise<void>; close: () => void }) {
   const tree = workspace.selectedProjectId === summary.project.id ? workspace.selectedProject : null
-  return <aside role={mobile ? 'dialog' : undefined} aria-modal={mobile ? true : undefined} tabIndex={mobile ? -1 : undefined} onKeyDown={event => { if (mobile && event.key === 'Escape') close() }} style={{ ...sidePanel, ...(mobile ? mobileDrawerLeft : {}) }} aria-label="项目结构">
+  const panelRef = useRef<HTMLElement>(null)
+  useLayoutEffect(() => { if (mobile && open) panelRef.current?.focus({ preventScroll: true }) }, [mobile, open])
+  return <aside ref={panelRef} id="novel-project-tree" role={mobile ? 'dialog' : undefined} tabIndex={mobile ? -1 : undefined} aria-hidden={!open || undefined} {...(!open ? { inert: '' } : {})} data-novel-drawer={mobile || undefined} data-open={open} onKeyDown={event => { if (mobile && event.key === 'Escape') { event.stopPropagation(); close() } }} style={{ ...sidePanel, ...(mobile ? mobileDrawerLeft : {}) }} aria-label="项目结构">{renderItems && <>
     <div style={sideHeader}><strong>项目结构</strong>{mobile && <Button size="sm" variant="toolbar" aria-label="关闭项目结构" icon={<IconCloseOutline16 size={16} />} onClick={close} />}</div>
     <nav style={{ padding: '8px 8px 2px' }}><TreeNav icon={<IconDataOutline16 size={16} />} label="创作准备" active={section === 'overview'} disabled={readOnly} onClick={() => { selectSection('overview') }} /><TreeNav icon={<IconPlayOutline16 size={16} />} label="批量生成" active={section === 'batches'} onClick={() => { selectSection('batches') }} /><TreeNav icon={<IconDataOutline16 size={16} />} label="创作统计" active={section === 'statistics'} onClick={() => { selectSection('statistics') }} /><TreeNav icon={<IconUserOutline16 size={16} />} label="人物事实" active={section === 'entities'} onClick={() => { selectSection('entities') }} /><TreeNav icon={<IconBranchOutline16 size={16} />} label="实体关系" active={section === 'relationships'} onClick={() => { selectSection('relationships') }} /><TreeNav icon={<IconThinkOutline16 size={16} />} label="Canon 事实" active={section === 'canon'} onClick={() => { selectSection('canon') }} /><TreeNav icon={<IconListPenOutline16 size={16} />} label="时间线看板" active={section === 'timeline'} onClick={() => { selectSection('timeline') }} /><TreeNav icon={<IconWarningOutline16 size={16} />} label="伏笔事实" active={section === 'foreshadowing'} onClick={() => { selectSection('foreshadowing') }} /><TreeNav icon={<IconDataOutline16 size={16} />} label="记忆" active={section === 'memory'} onClick={() => { selectSection('memory') }} /></nav>
     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '16px 12px 7px' }}><span style={sectionLabel}>{readOnly ? '正文结构 · 只读' : '正文结构'}</span><Button size="sm" variant="ghost" aria-label="新建章节" disabled={readOnly} icon={<IconPlusOutline16 size={14} />} onClick={() => { void createChapter() }}>新章</Button></div>
     <div style={{ padding: '0 8px 16px', overflow: 'auto' }}>{tree?.books.map(book => <div key={book.id}><div style={treeGroup}><IconFolderOpenOutline16 size={15} />{book.title}</div>{book.volumes.map(volume => <div key={volume.id}><div style={{ ...treeGroup, paddingLeft: 22 }}><IconFolderOpenOutline16 size={14} />{volume.title}</div>{volume.chapters.map(chapter => <button type="button" key={chapter.id} onClick={() => { void selectChapter(chapter.id).then(opened => { if (opened) close() }) }} style={{ ...treeRow, background: chapter.id === workspace.selectedChapterId ? color.active : 'transparent' }}><span style={{ width: 22, color: color.tertiary, fontFamily: 'var(--ds-font-family-code, monospace)', fontSize: 10 }}>{String(chapter.chapterNumber).padStart(2, '0')}</span><span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{chapter.title}</span>{chapter.status === 'approved' && <StateDot state="done" size={8} />}</button>)}</div>)}</div>)}</div>
-    <div style={{ marginTop: 'auto', padding: 8, borderTop: `1px solid ${color.borderSoft}` }}><TreeNav icon={<IconArchiveOutline20 size={16} />} label="故事资料" active={section === 'sources'} onClick={() => { selectSection('sources') }} /><TreeNav icon={<IconSettingsOutline16 size={16} />} label="项目设置" disabled /></div>
-  </aside>
+    <div style={{ marginTop: 'auto', padding: 8, borderTop: `1px solid ${color.borderSoft}` }}><TreeNav icon={<IconArchiveOutline20 size={16} />} label="故事资料" active={section === 'sources'} onClick={() => { selectSection('sources') }} /></div>
+  </>}</aside>
 }
 
 function ProjectOverview({ summary, runs, openChapter, createChapter, mobile }: { summary: StudioProjectSummary; runs: WorkflowRun[]; openChapter: (id: string) => Promise<boolean>; createChapter: () => Promise<void>; mobile: boolean }) {
@@ -642,8 +655,7 @@ function FoundationSequence({ projectId, chapterCount, createChapter }: { projec
       })
       if (refreshWorkspace) await load()
     }
-    const timer = window.setInterval(() => { void poll() }, 650)
-    return () => { window.clearInterval(timer) }
+    return pollAfter(650, poll)
   }, [runs, load])
   const startRun = async (kind: ProjectFoundationKind, guided: boolean) => {
     setBusy(kind); setError(null)
@@ -787,7 +799,7 @@ function FoundationRunPanel({ run, busy, submit, finish, cancel, retry }: { run:
   const confirmedQuestions = run.questions.filter(question => run.answers.some(answer => answer.questionId === question.id))
   const pendingQuestions = run.questions.filter(question => !run.answers.some(answer => answer.questionId === question.id))
   return <section aria-live="polite" style={{ width: '100%', minWidth: 0, boxSizing: 'border-box', marginTop: 12, border: `1px solid ${run.status === 'failed' ? color.danger : color.border}`, borderRadius: 8, background: color.layer, overflow: 'hidden' }}>
-    <div style={{ padding: '12px 13px 11px', borderBottom: `1px solid ${color.borderSoft}` }}><div style={{ display: 'flex', alignItems: 'center', gap: 8 }}><StateDot state={run.status === 'failed' ? 'error' : run.status === 'waiting_input' ? 'warning' : 'ongoing'} size={8} /><strong style={{ fontSize: 12 }}>{foundationRunTitle(run)}</strong><span style={{ marginLeft: 'auto', color: color.tertiary, fontFamily: 'var(--ds-font-family-code, monospace)', fontSize: 10 }}>{run.progress}%</span></div><div style={{ height: 4, marginTop: 9, borderRadius: 4, overflow: 'hidden', background: color.module }}><div style={{ width: `${run.progress}%`, height: '100%', borderRadius: 4, background: run.status === 'failed' ? color.danger : run.status === 'waiting_input' ? color.warning : color.brand, transition: 'width 180ms ease-out' }} /></div><div style={{ display: 'flex', justifyContent: 'space-between', gap: 10, marginTop: 7, color: color.tertiary, fontSize: 10 }}><span>{foundationPhaseLabel(run.phase)}</span><span style={{ fontFamily: 'var(--ds-font-family-code, monospace)' }}>{generationPulse(run.generationTelemetry, run.status === 'planning' || run.status === 'generating')}</span></div></div>
+    <div style={{ padding: '12px 13px 11px', borderBottom: `1px solid ${color.borderSoft}` }}><div style={{ display: 'flex', alignItems: 'center', gap: 8 }}><StateDot state={run.status === 'failed' ? 'error' : run.status === 'waiting_input' ? 'warning' : 'ongoing'} size={8} /><strong style={{ fontSize: 12 }}>{foundationRunTitle(run)}</strong><span style={{ marginLeft: 'auto', color: color.tertiary, fontFamily: 'var(--ds-font-family-code, monospace)', fontSize: 10 }}>{run.progress}%</span></div><div style={{ height: 4, marginTop: 9, borderRadius: 4, overflow: 'hidden', background: color.module }}><div data-novel-progress style={{ transform: `scaleX(${run.progress / 100})`, height: '100%', borderRadius: 4, background: run.status === 'failed' ? color.danger : run.status === 'waiting_input' ? color.warning : color.brand }} /></div><div style={{ display: 'flex', justifyContent: 'space-between', gap: 10, marginTop: 7, color: color.tertiary, fontSize: 10 }}><span>{foundationPhaseLabel(run.phase)}</span><span style={{ fontFamily: 'var(--ds-font-family-code, monospace)' }}>{generationPulse(run.generationTelemetry, run.status === 'planning' || run.status === 'generating')}</span></div></div>
     <div style={{ display: 'grid', gridTemplateColumns: `repeat(${steps.length},minmax(92px,1fr))`, overflowX: 'auto', borderBottom: `1px solid ${color.borderSoft}` }}>{steps.map((step, index) => <div key={step} style={{ minWidth: 92, padding: '8px 9px', borderRight: index < steps.length - 1 ? `1px solid ${color.borderSoft}` : undefined, color: index < currentStep ? color.success : index === currentStep ? color.text : color.tertiary, fontSize: 9, whiteSpace: 'nowrap' }}><span style={{ marginRight: 5, fontFamily: 'var(--ds-font-family-code, monospace)' }}>{String(index + 1).padStart(2, '0')}</span>{step}</div>)}</div>
     {(run.phase === 'generating_content' || run.streamedText.length > 0) && <LiveManuscriptPreview text={run.streamedText} active={run.status === 'generating'} telemetry={run.generationTelemetry} interrupted={run.status === 'failed' || run.status === 'cancelled'} />}
     {run.guided && <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0,1fr) auto', gap: 12, alignItems: 'start', padding: '11px 13px', borderBottom: run.status === 'waiting_input' || confirmedQuestions.length > 0 ? `1px solid ${color.borderSoft}` : undefined, background: color.module }}><div><div style={{ display: 'flex', alignItems: 'center', gap: 7 }}><StateDot state={run.informationReady ? 'done' : 'warning'} size={7} /><strong style={{ fontSize: 11 }}>{run.informationReady ? '信息已充分' : '信息尚未充分'}</strong></div><span style={{ display: 'block', marginTop: 4, color: color.secondary, fontSize: 10, lineHeight: 1.5 }}>{run.readinessSummary || 'AI 正在检查生成所需的关键方向。'}</span></div><span style={{ color: color.tertiary, fontFamily: 'var(--ds-font-family-code, monospace)', fontSize: 9, whiteSpace: 'nowrap' }}>ROUND {String(Math.max(run.planningRound, 1)).padStart(2, '0')} · 已确认 {run.answers.length}</span></div>}
@@ -878,6 +890,8 @@ function EntityRelationshipsWorkspace({ project, narrow, refreshProject }: { pro
   const [error, setError] = useState<string | null>(null)
   const [editorOpen, setEditorOpen] = useState(false)
   const loadRequestRef = useRef(0)
+  const moreRequestRef = useRef<number | null>(null)
+  const [loadedQuery, setLoadedQuery] = useState<RelationshipQueryState | null>(null)
 
   const relationshipUrls = useCallback((cursor?: string) => {
     const graphParams = new URLSearchParams({ depth: String(queryState.depth), limitNodes: String(queryState.depth === 2 ? 80 : 60), limitEdges: String(queryState.depth === 2 ? 180 : 120) })
@@ -892,9 +906,9 @@ function EntityRelationshipsWorkspace({ project, narrow, refreshProject }: { pro
     return { graph: `${base}/graph?${graphParams}`, list: `${base}?${listParams}` }
   }, [project.id, queryState])
 
-  const load = useCallback(async (quiet = false) => {
+  const load = useCallback(async () => {
     const requestId = ++loadRequestRef.current
-    if (!quiet) setLoading(true)
+    setLoading(true); setListLoadingMore(false)
     try {
       const urls = relationshipUrls()
       const [nextGraph, nextPage, nextCandidates, nextRuns, modeResult, knowledge] = await Promise.all([
@@ -907,24 +921,33 @@ function EntityRelationshipsWorkspace({ project, narrow, refreshProject }: { pro
       ])
       if (requestId !== loadRequestRef.current) return
       setGraph(nextGraph); setRelationshipPage(nextPage); setCandidates(nextCandidates); setExtractionRuns(nextRuns); setEntityOptions(knowledge.entities); setMode(typeof modeResult === 'string' ? modeResult : modeResult.mode); setError(null)
+      setLoadedQuery(queryState)
     } catch (cause) { if (requestId === loadRequestRef.current) setError(cause instanceof Error ? cause.message : String(cause)) }
-    finally { if (!quiet && requestId === loadRequestRef.current) setLoading(false) }
-  }, [project.id, relationshipUrls])
-  useEffect(() => { setGraph(null); setRelationshipPage(null); setCandidates([]); setExtractionRuns([]); setEntityOptions([]); setEditorOpen(false); setQueryState({ q: '', rootEntityId: null, depth: 1, category: 'all', factLayer: 'all', atStoryOrder: null }) }, [project.id])
+    finally { if (requestId === loadRequestRef.current) setLoading(false) }
+  }, [project.id, queryState, relationshipUrls])
+  const latestLoad = useRef(load)
+  useLayoutEffect(() => { latestLoad.current = load }, [load])
   useEffect(() => {
+    setLoading(true)
     const timer = window.setTimeout(() => { void load() }, queryState.q ? 240 : 0)
-    return () => { window.clearTimeout(timer) }
+    return () => { window.clearTimeout(timer); loadRequestRef.current += 1 }
   }, [load, queryState.q])
 
   const loadMoreRelationships = async () => {
     const cursor = relationshipPage?.nextCursor
-    if (!cursor || listLoadingMore) return
+    const requestId = loadRequestRef.current
+    if (!cursor || loading || loadedQuery !== queryState || moreRequestRef.current === requestId) return
+    moreRequestRef.current = requestId
     setListLoadingMore(true); setError(null)
     try {
       const next = await api<RelationshipListPage>(relationshipUrls(cursor).list)
-      setRelationshipPage(current => current ? { ...next, items: [...current.items, ...next.items] } : next)
-    } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)) }
-    finally { setListLoadingMore(false) }
+      if (requestId !== loadRequestRef.current) return
+      setRelationshipPage(current => current ? { ...next, items: [...new Map([...current.items, ...next.items].map(item => [item.id, item])).values()] } : next)
+    } catch (cause) {
+      if (requestId === loadRequestRef.current) setError(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      if (moreRequestRef.current === requestId) { moreRequestRef.current = null; setListLoadingMore(false) }
+    }
   }
 
   const changeMode = async (nextMode: RelationshipMode) => {
@@ -933,7 +956,7 @@ function EntityRelationshipsWorkspace({ project, narrow, refreshProject }: { pro
     try {
       const result = await api<RelationshipMode | { mode: RelationshipMode }>(`/projects/${encodeURIComponent(project.id)}/relationships/mode`, { method: 'POST', body: JSON.stringify({ mode: nextMode, baseRevision: project.revision }) })
       setMode(typeof result === 'string' ? result : result.mode)
-      await refreshProject(); await load(true)
+      await refreshProject(); await latestLoad.current()
     } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)) }
     finally { setModeBusy(false) }
   }
@@ -945,7 +968,7 @@ function EntityRelationshipsWorkspace({ project, narrow, refreshProject }: { pro
       input = confirmed
     }
     await api(`/projects/${encodeURIComponent(project.id)}/relationships/candidates/${encodeURIComponent(candidateId)}/${action}`, { method: 'POST', body: JSON.stringify({ ...input, projectRevision: project.revision }) })
-    await refreshProject(); await load(true)
+    await refreshProject(); await latestLoad.current()
   }
   const decideBatch = async (requests: readonly RelationshipCandidateReviewRequest[]) => {
     const decisions = requests.map(({ candidateId, decision }) => {
@@ -954,7 +977,7 @@ function EntityRelationshipsWorkspace({ project, narrow, refreshProject }: { pro
       return { candidateId, decision: 'confirm' as const, ...input }
     })
     await api<RelationshipCandidateBatchResult[]>(`/projects/${encodeURIComponent(project.id)}/relationships/candidates/batch`, { method: 'POST', body: JSON.stringify({ decisions, projectRevision: project.revision }) })
-    await refreshProject(); await load(true)
+    await refreshProject(); await latestLoad.current()
   }
   const evidence = async (relationshipId: string) => {
     const values = await api<EntityRelationshipEvidence[]>(`/projects/${encodeURIComponent(project.id)}/relationships/${encodeURIComponent(relationshipId)}/evidence`)
@@ -977,8 +1000,8 @@ function EntityRelationshipsWorkspace({ project, narrow, refreshProject }: { pro
     {project.status === 'archived' && <div className="ns-relationship-archive">此项目已归档。关系事实和证据可查看，但不能修改。</div>}
     {project.status !== 'archived' && !loading && entityOptions.length < 2 && <div className="ns-relationship-archive">手工建立关系至少需要两个故事实体。先批准人物体系或章节，让人物、地点等事实进入项目。</div>}
     {extractionRuns.length > 0 && <details className="ns-relationship-runs"><summary>最近关系提取运行 · {extractionRuns.length}</summary><div>{extractionRuns.map(run => <span key={run.id}><b>{run.automationMode.toUpperCase()}</b> · {relationshipRunStatusLabel(run.status)} · {run.candidateCount} 条候选{run.pendingCount ? `，${run.pendingCount} 条待处理` : ''} · {formatTime(run.createdAt)}</span>)}</div></details>}
-    {editorOpen && graph && <RelationshipEditor project={project} nodes={entityOptions.length ? entityOptions : graph.nodes} relationships={relationshipPage?.items ?? graph.edges} close={() => { setEditorOpen(false) }} changed={async () => { setEditorOpen(false); await refreshProject(); await load(true) }} />}
-    <EntityRelationshipsPanel nodes={nodes} entityOptions={allNodes} relationships={edges} listRelationships={listEdges} listTotal={relationshipPage?.total ?? listEdges.length} listNextCursor={relationshipPage?.nextCursor ?? null} listLoadingMore={listLoadingMore} candidates={panelCandidates} loading={loading} error={error} narrow={narrow} initialMode={narrow ? 'list' : 'graph'} queryState={queryState} onQueryStateChange={setQueryState} onLoadMoreRelationships={loadMoreRelationships} onRetry={() => load()} onRequestEvidence={evidence} onDecideCandidate={project.status === 'archived' ? undefined : decide} onDecideCandidates={project.status === 'archived' ? undefined : decideBatch} />
+    {editorOpen && graph && <RelationshipEditor project={project} nodes={entityOptions.length ? entityOptions : graph.nodes} relationships={relationshipPage?.items ?? graph.edges} close={() => { setEditorOpen(false) }} changed={async () => { setEditorOpen(false); await refreshProject(); await latestLoad.current() }} />}
+    <EntityRelationshipsPanel nodes={nodes} entityOptions={allNodes} relationships={edges} listRelationships={listEdges} listTotal={relationshipPage?.total ?? listEdges.length} listNextCursor={relationshipPage?.nextCursor ?? null} listLoadingMore={listLoadingMore || loading} candidates={panelCandidates} loading={loading && !graph} refreshing={loading && Boolean(graph)} error={error} narrow={narrow} initialMode={narrow ? 'list' : 'graph'} queryState={queryState} onQueryStateChange={setQueryState} onLoadMoreRelationships={loadMoreRelationships} onRetry={() => load()} onRequestEvidence={evidence} onDecideCandidate={project.status === 'archived' ? undefined : decide} onDecideCandidates={project.status === 'archived' ? undefined : decideBatch} />
     {graph?.truncated && <div className="ns-relationship-truncated">当前视图已按 {queryState.depth === 2 ? '80 个实体 / 180 条关系' : '60 个实体 / 120 条关系'} 限幅。切换中心实体或使用分页列表继续查看。</div>}
   </div>
 }
@@ -1145,12 +1168,14 @@ function ChapterEditor({ chapter, projectRuns, readOnly, refresh, registerBefore
   const waitingApprovalTargetId = activeRun?.status === 'waiting_approval' ? activeRun.approval?.manuscriptVersionId ?? null : null
   const waitingApprovalTargetVersion = waitingApprovalTargetId ? chapter.versions.find(version => version.id === waitingApprovalTargetId) ?? null : null
   const waitingApprovalTargetError = activeRun?.status !== 'waiting_approval' ? null : !waitingApprovalTargetId ? '审批记录缺少目标正文版本，当前不能批准；请刷新或重试该工作流。' : !waitingApprovalTargetVersion ? `待审批版本 ${waitingApprovalTargetId} 未出现在本章版本列表中，当前不能批准。` : null
-  const initialComparison = defaultVersionComparison(chapter.versions, current?.id ?? null)
+  const initialComparison = useMemo(() => defaultVersionComparison(chapter.versions, current?.id ?? null), [chapter.versions, current?.id])
   const [content, setContent] = useState(current?.content ?? '')
   const [dirty, setDirty] = useState(false)
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState<string | null>(null)
+  const [saveConflict, setSaveConflict] = useState<ChapterSaveConflict | null>(null)
   const [recoveryDraft, setRecoveryDraft] = useState<ChapterRecoveryDraft | null>(null)
+  const [recoveryStored, setRecoveryStored] = useState(false)
   const [foundation, setFoundation] = useState<ProjectFoundationWorkspace | null>(null)
   const [foundationError, setFoundationError] = useState<string | null>(null)
   const [modelRuns, setModelRuns] = useState<ModelRun[]>([])
@@ -1178,9 +1203,16 @@ function ChapterEditor({ chapter, projectRuns, readOnly, refresh, registerBefore
   const dirtyRef = useRef(dirty); dirtyRef.current = dirty
   const contentRef = useRef(content); contentRef.current = content
   const revisionRef = useRef(chapter.revision)
+  const baseVersionIdRef = useRef(current?.id ?? null)
   const savedContentRef = useRef(current?.content ?? '')
-  const loadedChapterIdRef = useRef(chapter.id)
   const savingPromiseRef = useRef<Promise<void> | null>(null)
+  const saveConflictRef = useRef<ChapterSaveConflict | null>(null)
+  const generationReadRef = useRef<AbortController | null>(null)
+  const sourcesRequestRef = useRef<{ signal: AbortSignal; promise: Promise<void> } | null>(null)
+  const recordSaveConflict = useCallback((conflict: ChapterSaveConflict | null) => {
+    saveConflictRef.current = conflict
+    setSaveConflict(conflict)
+  }, [])
   const rewriteBusy = selectionRewrite?.status === 'loading'
   const rewriteComposerOpen = selectionRewrite?.mode === 'composer'
   const rewriteComposerOpenRef = useRef(rewriteComposerOpen); rewriteComposerOpenRef.current = rewriteComposerOpen
@@ -1188,14 +1220,24 @@ function ChapterEditor({ chapter, projectRuns, readOnly, refresh, registerBefore
     if (readOnly) return
     contentRef.current = value
     setContent(value)
-    const changed = value !== savedContentRef.current
+    const changed = Boolean(saveConflictRef.current) || value !== savedContentRef.current
     dirtyRef.current = changed; setDirty(changed); setSaveError(null); setRecoveryDraft(null)
-    if (changed) writeChapterRecoveryDraft(chapter.id, current?.id ?? null, revisionRef.current, value)
-    else clearChapterRecoveryDraft(chapter.id)
-  }, [chapter.id, current?.id, readOnly])
-  const restoreRecoveryDraft = () => { if (recoveryDraft && !readOnly) rememberLocalEdit(recoveryDraft.content) }
+    if (changed) setRecoveryStored(writeChapterRecoveryDraft(chapter.id, baseVersionIdRef.current, revisionRef.current, value))
+    else { clearChapterRecoveryDraft(chapter.id); setRecoveryStored(false) }
+  }, [chapter.id, readOnly])
+  const restoreRecoveryDraft = () => {
+    if (!recoveryDraft || readOnly) return
+    if (recoveryDraft.baseRevision !== chapter.revision || recoveryDraft.baseVersionId !== (current?.id ?? null)) {
+      revisionRef.current = recoveryDraft.baseRevision
+      baseVersionIdRef.current = recoveryDraft.baseVersionId
+      recordSaveConflict({ status: 'ready', revision: chapter.revision, content: current?.content ?? '' })
+    }
+    rememberLocalEdit(recoveryDraft.content)
+  }
   const discardRecoveryDraft = () => { clearChapterRecoveryDraft(chapter.id); setRecoveryDraft(null) }
-  useEffect(() => { revisionRef.current = chapter.revision }, [chapter.id, chapter.revision])
+  useLayoutEffect(() => {
+    if (!dirtyRef.current && !savingPromiseRef.current) revisionRef.current = Math.max(chapter.revision, revisionRef.current)
+  }, [chapter.revision])
   useEffect(() => {
     if (!selectionRewrite) return
     const shell = editorShellRef.current
@@ -1225,20 +1267,18 @@ function ChapterEditor({ chapter, projectRuns, readOnly, refresh, registerBefore
     return () => { window.cancelAnimationFrame(frame); resizeObserver?.disconnect(); window.removeEventListener('resize', reposition) }
   }, [selectionRewrite?.mode, selectionRewrite?.snapshot.start, selectionRewrite?.snapshot.end])
   useEffect(() => {
-    const comparison = defaultVersionComparison(chapter.versions, current?.id ?? null)
     const savedContent = current?.content ?? ''
-    const switchedChapter = loadedChapterIdRef.current !== chapter.id
-    loadedChapterIdRef.current = chapter.id
+    if (saveConflictRef.current || (dirtyRef.current && contentRef.current !== savedContent)) return
+    if (chapter.revision < revisionRef.current) return
+    revisionRef.current = chapter.revision
+    baseVersionIdRef.current = current?.id ?? null
     savedContentRef.current = savedContent
     const localDraft = readOnly ? null : readChapterRecoveryDraft(chapter.id)
-    if (!switchedChapter && dirtyRef.current && contentRef.current !== savedContent) {
-      setRecoveryDraft(null)
-      return
-    }
     rewriteControllerRef.current?.abort(); rewriteControllerRef.current = null; setSelectionRewrite(null); contentRef.current = savedContent; setContent(savedContent); dirtyRef.current = false; setDirty(false); setSaveError(null)
+    setRecoveryStored(false)
     if (localDraft?.content === savedContent) { clearChapterRecoveryDraft(chapter.id, savedContent); setRecoveryDraft(null) }
     else setRecoveryDraft(localDraft)
-    setReviewLeftVersionId(comparison.left); setReviewRightVersionId(comparison.right); setEditorMode('write')
+    setReviewLeftVersionId(initialComparison.left); setReviewRightVersionId(initialComparison.right); setEditorMode('write')
   }, [chapter.id, current?.id, readOnly])
   useEffect(() => () => { rewriteControllerRef.current?.abort() }, [])
   useEffect(() => { setKnowledge(null); setKnowledgeError(null); setInspectorOpen(false); setEditorMode('write') }, [chapter.projectId, chapter.id])
@@ -1266,62 +1306,89 @@ function ChapterEditor({ chapter, projectRuns, readOnly, refresh, registerBefore
     setFoundation(null); setFoundationError(null)
     void api<ProjectFoundationWorkspace>(`/projects/${encodeURIComponent(chapter.projectId)}/foundation`).then(setFoundation).catch(cause => { setFoundationError(cause instanceof Error ? cause.message : String(cause)) })
   }, [chapter.projectId])
-  const loadModelRuns = useCallback(async () => {
-    try { setModelRuns(await api<ModelRun[]>(`/chapters/${encodeURIComponent(chapter.id)}/model-runs`)) }
-    catch { /* Live preview polling may retry without replacing the editor. */ }
+  const loadModelRuns = useCallback(async (signal: AbortSignal) => {
+    try {
+      const runs = await api<ModelRun[]>(`/chapters/${encodeURIComponent(chapter.id)}/model-runs`, { signal })
+      if (!signal.aborted) setModelRuns(runs)
+    } catch { /* Keep the last readable preview and retry on the next live poll. */ }
   }, [chapter.id])
-  const loadGenerationSources = useCallback(async () => {
+  const loadGenerationSources = useCallback((): Promise<void> => {
+    const signal = generationReadRef.current?.signal
+    if (!signal || signal.aborted) return Promise.resolve()
+    if (sourcesRequestRef.current?.signal === signal) return sourcesRequestRef.current.promise
     setGenerationSourcesLoading(true)
-    try { setGenerationSources(await api<GenerationSources>(`/chapters/${encodeURIComponent(chapter.id)}/generation-sources`)); setGenerationSourcesError(null) }
-    catch (cause) { setGenerationSourcesError(cause instanceof Error ? cause.message : String(cause)) }
-    finally { setGenerationSourcesLoading(false) }
+    const promise = api<GenerationSources>(`/chapters/${encodeURIComponent(chapter.id)}/generation-sources`, { signal }).then(sources => {
+      if (!signal.aborted) { setGenerationSources(sources); setGenerationSourcesError(null) }
+    }).catch(cause => {
+      if (!signal.aborted) setGenerationSourcesError(cause instanceof Error ? cause.message : String(cause))
+    }).finally(() => {
+      if (!signal.aborted) { sourcesRequestRef.current = null; setGenerationSourcesLoading(false) }
+    })
+    sourcesRequestRef.current = { signal, promise }
+    return promise
   }, [chapter.id])
   useEffect(() => {
-    setModelRuns([]); setGenerationSources(null); setGenerationSourcesError(null); setGenerationSourcesLoading(true); setDismissedPreviewId(null); void loadModelRuns(); void loadGenerationSources()
-    if (!activeRun || !['running','cancel_requested','failed'].includes(activeRun.status)) return
-    const timer = window.setInterval(() => { void loadModelRuns(); void loadGenerationSources() }, 650)
-    return () => { window.clearInterval(timer) }
-  }, [chapter.id, activeRun?.id, activeRun?.currentNodeKey, activeRun?.status, loadGenerationSources, loadModelRuns])
-  const save = useCallback((origin: 'user' | 'autosave'): Promise<void> => {
+    const controller = new AbortController()
+    generationReadRef.current = controller
+    const readModelRuns = () => loadModelRuns(controller.signal)
+    const live = activeRun?.status === 'running' || activeRun?.status === 'cancel_requested'
+    if (!live) {
+      void readModelRuns(); void loadGenerationSources()
+      return () => { controller.abort() }
+    }
+    const stopModelPoll = pollAfter(650, readModelRuns, true)
+    const stopSourcesPoll = pollAfter(650, loadGenerationSources, true)
+    return () => { controller.abort(); stopModelPoll(); stopSourcesPoll() }
+  }, [activeRun?.id, activeRun?.currentNodeKey, activeRun?.status, loadGenerationSources, loadModelRuns])
+  const markSaved = useCallback((savedChapter: ChapterDetail, value: string) => {
+    revisionRef.current = savedChapter.revision
+    baseVersionIdRef.current = savedChapter.currentDraftVersionId ?? savedChapter.currentApprovedVersionId
+    savedContentRef.current = value
+    clearChapterRecoveryDraft(chapter.id, value)
+    if (contentRef.current === value) {
+      dirtyRef.current = false
+      setDirty(false); setRecoveryDraft(null); setRecoveryStored(false)
+    }
+    setSaveError(null)
+    recordSaveConflict(null)
+  }, [chapter.id, recordSaveConflict])
+  const checkSaveConflict = useCallback(async (value: string): Promise<boolean> => {
+    if (saveConflictRef.current?.status === 'loading') return false
+    recordSaveConflict({ status: 'loading' })
+    try {
+      const latest = await api<ChapterDetail>(`/chapters/${encodeURIComponent(chapter.id)}`)
+      const latestVersion = latest.versions.find(version => version.id === latest.currentDraftVersionId) ?? latest.versions.find(version => version.id === latest.currentApprovedVersionId)
+      if (latestVersion?.content === value && contentRef.current === value) {
+        markSaved(latest, value)
+        await refresh(true)
+        return true
+      }
+      recordSaveConflict({ status: 'ready', revision: latest.revision, content: latestVersion?.content ?? '' })
+      return false
+    } catch {
+      recordSaveConflict({ status: 'unavailable' })
+      return false
+    }
+  }, [chapter.id, markSaved, recordSaveConflict, refresh])
+  const save = useCallback((origin: 'user' | 'autosave', reviewedConflict?: Extract<ChapterSaveConflict, { status: 'ready' }>): Promise<void> => {
     if (readOnly) return Promise.reject(new Error('归档项目为只读状态。'))
     if (savingPromiseRef.current) return savingPromiseRef.current
+    if (saveConflictRef.current && saveConflictRef.current !== reviewedConflict) return Promise.reject(new Error('请先核对服务器正文，再确认保存本地稿。'))
     if (!dirtyRef.current) return Promise.resolve()
     if (rewriteControllerRef.current || rewriteComposerOpenRef.current) return Promise.reject(new Error('请先完成或取消选区重写，再离开当前章节。'))
     const value = contentRef.current
     setSaving(true); setSaveError(null)
-    const request = api<ChapterDetail>(`/chapters/${encodeURIComponent(chapter.id)}/drafts`, { method: 'POST', body: JSON.stringify({ content: value, baseRevision: revisionRef.current, origin }) })
+    const request = api<ChapterDetail>(`/chapters/${encodeURIComponent(chapter.id)}/drafts`, { method: 'POST', body: JSON.stringify({ content: value, baseRevision: reviewedConflict?.revision ?? revisionRef.current, origin }) })
       .then(async savedChapter => {
-        revisionRef.current = savedChapter.revision
-        savedContentRef.current = value
-        clearChapterRecoveryDraft(chapter.id, value)
-        if (contentRef.current === value) { dirtyRef.current = false; setDirty(false); setRecoveryDraft(null) }
+        markSaved(savedChapter, value)
         await refresh(true)
       })
     const tracked = request.catch(async cause => {
       if (cause instanceof NovelApiError && cause.code === 'revision-conflict') {
-        try {
-          const latest = await api<ChapterDetail>(`/chapters/${encodeURIComponent(chapter.id)}`)
-          const latestVersion = latest.versions.find(version => version.id === latest.currentDraftVersionId) ?? latest.versions.find(version => version.id === latest.currentApprovedVersionId)
-          revisionRef.current = latest.revision
-          savedContentRef.current = latestVersion?.content ?? ''
-          if (latestVersion?.content === value) {
-            clearChapterRecoveryDraft(chapter.id, value)
-            if (contentRef.current === value) { dirtyRef.current = false; setDirty(false); setRecoveryDraft(null) }
-            setSaveError(null)
-            await refresh(true)
-            return
-          }
-          await refresh(true)
-          const conflict = new Error('服务器正文已在另一个窗口更新；本地恢复草稿仍保留，请核对后再次保存。')
-          setSaveError(conflict.message)
-          throw conflict
-        } catch (refreshCause) {
-          if (!(refreshCause instanceof Error) || !refreshCause.message.includes('本地恢复草稿仍保留')) setSaveError(cause.message)
-          throw refreshCause
-        }
+        if (await checkSaveConflict(value)) return
+        throw new Error('服务器正文已更新，请核对后再次保存。')
       }
-      const message = cause instanceof Error ? cause.message : String(cause)
-      setSaveError(message)
+      setSaveError(cause instanceof Error ? cause.message : String(cause))
       throw cause
     }).finally(() => {
       if (savingPromiseRef.current === tracked) savingPromiseRef.current = null
@@ -1329,7 +1396,7 @@ function ChapterEditor({ chapter, projectRuns, readOnly, refresh, registerBefore
     })
     savingPromiseRef.current = tracked
     return tracked
-  }, [chapter.id, readOnly, refresh])
+  }, [chapter.id, checkSaveConflict, markSaved, readOnly, refresh])
   const flushBeforeLeave = useCallback(async (): Promise<void> => {
     if (readOnly) return
     if (rewriteControllerRef.current || rewriteComposerOpenRef.current) throw new Error('请先完成或取消选区重写，再离开当前章节。')
@@ -1349,7 +1416,11 @@ function ChapterEditor({ chapter, projectRuns, readOnly, refresh, registerBefore
     window.addEventListener('beforeunload', warnBeforeUnload)
     return () => { window.removeEventListener('beforeunload', warnBeforeUnload) }
   }, [dirty, readOnly])
-  useEffect(() => { if (!dirty || readOnly || saving || rewriteComposerOpen) return; const timer = window.setTimeout(() => { void save('autosave').catch(() => {}) }, 1200); return () => { window.clearTimeout(timer) } }, [content, dirty, readOnly, rewriteComposerOpen, save, saving])
+  useEffect(() => {
+    if (!dirty || readOnly || saving || saveConflict || saveError || rewriteComposerOpen) return
+    const timer = window.setTimeout(() => { void save('autosave').catch(() => {}) }, 1200)
+    return () => { window.clearTimeout(timer) }
+  }, [content, dirty, readOnly, rewriteComposerOpen, save, saveConflict, saveError, saving])
   const orderedVersions = useMemo(() => [...chapter.versions].sort((left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt)), [chapter.versions])
   const reviewLeftVersion = orderedVersions.find(version => version.id === reviewLeftVersionId) ?? null
   const reviewRightVersion = orderedVersions.find(version => version.id === reviewRightVersionId) ?? current ?? orderedVersions[0] ?? null
@@ -1497,15 +1568,23 @@ function ChapterEditor({ chapter, projectRuns, readOnly, refresh, registerBefore
     <div style={{ minHeight: 56, flex: '0 0 56px', display: 'flex', alignItems: 'center', gap: 7, padding: '0 18px', borderBottom: `1px solid ${color.borderSoft}`, background: color.module, overflowX: 'auto' }}>
       {!readOnly && <><Button size="sm" variant="primary" style={{ flexShrink: 0, whiteSpace: 'nowrap' }} disabled={dirty || saving || Boolean(activeRun) || startingWorkflow || rewriteComposerOpen} icon={<IconPlayOutline16 size={15} />} onClick={() => { void createWorkflow() }}>{startingWorkflow ? '正在启动…' : '生成本章'}</Button>{foundationAdvisory && <span role="status" style={{ flexShrink: 0, color: color.warning, fontSize: 11 }}>{foundationAdvisory}</span>}</>}
       {selectionRewriteAvailable && <Tooltip label={selectionRewrite ? `已选中 ${formatNumber(selectionRewrite.snapshot.selectedText.length)} 个字符，点击填写改写要求` : '先在正文中选择一段文字'} delayMs={250}><Button size="sm" variant="outline" aria-label="选段改写" disabled={!selectionRewrite || rewriteBusy} icon={<IconEditOutline16 size={14} />} onMouseDown={event => { event.preventDefault() }} onClick={openSelectionRewriteComposer}>{selectionRewrite ? `已选 ${formatNumber(selectionRewrite.snapshot.selectedText.length)} 字` : '选段改写'}</Button></Tooltip>}
-      <span style={{ marginLeft: 'auto', display: 'flex', gap: 7, flexShrink: 0 }}>{!visibleDraftRun && <CopyTextButton text={visibleContent} />}{!readOnly && <><Button size="sm" variant="outline" disabled={!dirty || saving || Boolean(visibleDraftRun) || rewriteComposerOpen} onClick={() => { void save('user').catch(() => {}) }}>{saving ? '保存中' : dirty ? '保存' : '已保存'}</Button>{!activeRun && <Button size="sm" variant="outline" disabled={!chapter.currentDraftVersionId || dirty || approvalBusy || chapter.currentApprovedVersionId === chapter.currentDraftVersionId || rewriteComposerOpen} onClick={() => { void approveCurrentDraft() }}>{approvalBusy ? '批准中…' : '批准本章'}</Button>}</>}</span>
+      <span style={{ marginLeft: 'auto', display: 'flex', gap: 7, flexShrink: 0 }}>{!visibleDraftRun && <CopyTextButton text={visibleContent} />}{!readOnly && <><Button size="sm" variant="outline" disabled={!dirty || saving || Boolean(saveConflict) || Boolean(visibleDraftRun) || rewriteComposerOpen} onClick={() => { void save('user').catch(() => {}) }}>{saving ? '保存中' : dirty ? '保存' : '已保存'}</Button>{!activeRun && <Button size="sm" variant="outline" disabled={!chapter.currentDraftVersionId || dirty || approvalBusy || chapter.currentApprovedVersionId === chapter.currentDraftVersionId || rewriteComposerOpen} onClick={() => { void approveCurrentDraft() }}>{approvalBusy ? '批准中…' : '批准本章'}</Button>}</>}</span>
     </div>
     {readOnly && <div role="status" style={{ flex: '0 0 auto', padding: '8px 18px', borderBottom: `1px solid ${color.borderSoft}`, color: color.secondary, background: color.module, fontSize: 11 }}>此项目已归档。正文、版本和本章资料可查看；恢复项目后才能编辑或生成。</div>}
     {recoveryDraft && !readOnly && <div role="status" style={{ flex: '0 0 auto', display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8, padding: '9px 18px', borderBottom: `1px solid ${color.warning}`, background: color.module, fontSize: 11 }}><div style={{ minWidth: 0, flex: 1 }}><strong style={{ display: 'block' }}>发现浏览器恢复草稿</strong><span style={{ color: color.secondary }}>保存于 {formatTime(recoveryDraft.savedAt)}{recoveryDraft.baseVersionId !== (current?.id ?? null) ? '；服务器版本此后可能已更新，请恢复后核对' : ''}</span></div><Button size="sm" variant="ghost" onClick={discardRecoveryDraft}>丢弃</Button><Button size="sm" variant="primary" onClick={restoreRecoveryDraft}>恢复本地草稿</Button></div>}
+    {saveConflict && <section className="novel-save-conflict" aria-label="正文版本冲突">
+      <strong role="status">服务器正文已更新。自动保存已暂停，请核对本地稿。</strong>
+      {saveConflict.status === 'ready' ? <details key={saveConflict.revision}>
+        <summary>核对服务器正文（REV {saveConflict.revision}）</summary>
+        <pre>{saveConflict.content || '（空白正文）'}</pre>
+        <Button size="sm" variant="outline" disabled={saving || readOnly || rewriteComposerOpen} onClick={() => { void save('user', saveConflict).catch(() => {}) }}>{saving ? '正在保存…' : '确认以本地稿保存新版本'}</Button>
+      </details> : saveConflict.status === 'loading' ? <span role="status">正在读取服务器版本…</span> : <Button size="sm" variant="outline" onClick={() => { void checkSaveConflict(contentRef.current) }}>重新读取服务器正文</Button>}
+    </section>}
     {workflowBarRun && <ChapterWorkflowBar run={workflowBarRun} readOnly={readOnly} busy={workflowCommandBusy} error={activeRun ? waitingApprovalTargetError ?? workflowCommandError : null} approvalBlocked={activeRun?.status === 'waiting_approval' && !waitingApprovalReady} approvalEditing={dirty || rewriteBusy} command={workflowCommand} approveWaiting={() => { void approveWaitingDraft() }} />}
     <div style={{ position: 'relative', minHeight: 0, flex: 1, display: 'grid', gridTemplateColumns: inspectorOpen && !inspectorDrawer ? 'minmax(0,1fr) 350px' : 'minmax(0,1fr)', overflow: 'hidden' }}>
       <section aria-label={editorMode === 'review' ? '版本审阅区' : '章节编辑区'} style={{ minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
         {editorMode === 'review' && reviewLeftVersion && reviewRightVersion && versionDiff ? <VersionReviewSurface left={reviewLeftVersion} right={reviewRightVersion} diff={versionDiff} onReturn={() => { setEditorMode('write') }} /> : <div ref={editorShellRef} style={{ position: 'relative', minHeight: 0, flex: 1, overflow: 'hidden' }}>{visibleDraftRun ? <LiveManuscriptPreview text={visibleDraftRun.streamedText} active={visibleDraftRun.status === 'running'} telemetry={visibleDraftRun.generationTelemetry} interrupted={visibleDraftRun.status === 'failed'} fullHeight onDismiss={() => { setDismissedPreviewId(visibleDraftRun.id) }} /> : preparingFirstDraft && activeRun ? <WorkflowPreparingSurface run={activeRun} /> : <textarea ref={editorRef} aria-label="章节正文" value={content} readOnly={readOnly || saving || rewriteBusy} onChange={event => { setSelectionRewrite(null); rememberLocalEdit(event.target.value) }} onPointerUp={event => { const textarea = event.currentTarget; const point = { clientX: event.clientX, clientY: event.clientY }; window.requestAnimationFrame(() => { captureSelection(textarea, point) }) }} onKeyUp={event => { captureSelection(event.currentTarget) }} onKeyDown={event => { if (event.key === 'Escape' && !rewriteBusy) setSelectionRewrite(null) }} onScroll={() => { if (!rewriteBusy) setSelectionRewrite(null) }} onBlur={() => { window.requestAnimationFrame(() => { if (!rewriteBusy && !rewritePopoverRef.current?.contains(document.activeElement)) setSelectionRewrite(null) }) }} placeholder="开始写作…" style={{ ...editorStyle, cursor: readOnly ? 'default' : saving || rewriteBusy ? 'wait' : 'text' }} />}{selectionRewrite && selectionRewriteAvailable && <SelectionRewriteAction action={selectionRewrite} popoverRef={rewritePopoverRef} openComposer={openSelectionRewriteComposer} runQuick={runQuickSelectionRewrite} setInstruction={setSelectionRewriteInstruction} cancel={cancelSelectionRewrite} run={() => { void rewriteSelectedText() }} />}</div>}
-        <div style={{ minHeight: 34, flex: '0 0 34px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, padding: '0 18px', borderTop: `1px solid ${color.borderSoft}`, color: saveError || generationActionError || selectionRewrite?.error ? color.danger : color.tertiary, fontSize: 11 }}><span role={saveError ? 'alert' : undefined} style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{readOnly ? '归档只读；不会产生新的正文版本' : editorMode === 'review' ? '这里只比较两个版本的修改；返回正文后可继续编辑' : saveError ? `保存失败：${saveError}` : selectionRewrite?.error ? `重写失败：${selectionRewrite.error}` : generationActionError ? `生成失败：${generationActionError}` : rewriteBusy ? '只重写选中的文字；正文其他内容保持不变' : visibleDraftRun ? visibleDraftRun.status === 'running' ? '正文正在实时写入；完成后会保存为草稿' : '生成中断；以上文字未进入正式正文' : dirty ? '未保存；已同步写入浏览器恢复草稿，停笔后自动保存' : chapter.currentApprovedVersionId === chapter.currentDraftVersionId && chapter.currentDraftVersionId ? '当前版本已批准' : '选中一段文字，可重写、扩写或精简'}</span><span data-novel-word-count={visibleWordCount} style={{ flexShrink: 0, color: color.tertiary, fontVariantNumeric: 'tabular-nums' }}>本章字数 {formatNumber(visibleWordCount)} · REV {chapter.revision}</span></div>
+        <div style={{ minHeight: 34, flex: '0 0 34px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, padding: '0 18px', borderTop: `1px solid ${color.borderSoft}`, color: saveError || generationActionError || selectionRewrite?.error ? color.danger : color.tertiary, fontSize: 11 }}><span role={saveError ? 'alert' : undefined} style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{readOnly ? '归档只读；不会产生新的正文版本' : editorMode === 'review' ? '这里只比较两个版本的修改；返回正文后可继续编辑' : saveError ? `保存失败：${saveError}` : selectionRewrite?.error ? `重写失败：${selectionRewrite.error}` : generationActionError ? `生成失败：${generationActionError}` : rewriteBusy ? '只重写选中的文字；正文其他内容保持不变' : visibleDraftRun ? visibleDraftRun.status === 'running' ? '正文正在实时写入；完成后会保存为草稿' : '生成中断；以上文字未进入正式正文' : dirty ? recoveryStored ? '未保存 · 浏览器恢复草稿已更新' : '未保存 · 此次修改未写入浏览器恢复草稿' : chapter.currentApprovedVersionId === chapter.currentDraftVersionId && chapter.currentDraftVersionId ? '当前版本已批准' : '选中一段文字，可重写、扩写或精简'}</span><span data-novel-word-count={visibleWordCount} style={{ flexShrink: 0, color: color.tertiary, fontVariantNumeric: 'tabular-nums' }}>本章字数 {formatNumber(visibleWordCount)} · REV {chapter.revision}</span></div>
       </section>
       {inspectorOpen && <AuthorContextInspector drawer={inspectorDrawer} tab={inspectorTab} setTab={setInspectorTab} close={() => { setInspectorOpen(false) }} versions={orderedVersions} failedDraftRuns={modelRuns.filter(run => run.purpose === 'chapter-draft' && run.status === 'failed' && Boolean(run.streamedText))} currentDraftVersionId={chapter.currentDraftVersionId} currentApprovedVersionId={chapter.currentApprovedVersionId} reviewLeftVersionId={reviewLeftVersionId} reviewRightVersionId={reviewRightVersion?.id ?? null} setReviewLeftVersionId={setReviewLeftVersionId} selectVersion={selectVersion} compareVersion={compareVersion} continueEditingVersion={continueEditingVersion} canContinue={!readOnly && !dirty && !saving && !approvalBusy && !activeRun && !rewriteBusy} readOnly={readOnly} sources={generationSources} sourcesLoading={generationSourcesLoading} sourcesError={generationSourcesError} retrySources={loadGenerationSources} knowledge={knowledge} knowledgeError={knowledgeError} />}
     </div>
@@ -1739,7 +1818,7 @@ function workflowHasPersistentNotice(run: WorkflowRun): boolean {
 function formatTime(value: string) { return new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }).format(new Date(value)) }
 async function startWorkflow(chapterId: string, refresh: (quiet?: boolean) => Promise<void>) { await api(`/chapters/${encodeURIComponent(chapterId)}/workflows`, { method: 'POST', body: '{}' }); await refresh(true) }
 
-function TreeNav({ icon, label, active, disabled, badge, onClick }: { icon: ReactNode; label: string; active?: boolean; disabled?: boolean; badge?: number; onClick?: () => void }) { return <button className="novel-tree-nav" type="button" aria-current={active ? 'page' : undefined} disabled={disabled} onClick={onClick} style={{ ...treeNav, background: active ? color.active : 'transparent', opacity: disabled ? .5 : 1 }}>{icon}<span>{label}</span>{badge ? <span style={badgeStyle}>{badge}</span> : null}</button> }
+function TreeNav({ icon, label, active, disabled, badge, onClick }: { icon: ReactNode; label: string; active?: boolean; disabled?: boolean; badge?: number; onClick?: () => void }) { return <button className="novel-tree-nav" data-novel-feedback type="button" aria-current={active ? 'page' : undefined} disabled={disabled} onClick={onClick} style={{ ...treeNav, background: active ? color.active : 'transparent', opacity: disabled ? .5 : 1 }}>{icon}<span>{label}</span>{badge ? <span style={badgeStyle}>{badge}</span> : null}</button> }
 function SectionHeading({ title, meta }: { title: string; meta?: string }) { return <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}><h2 style={{ margin: 0, fontSize: 13, fontWeight: 600 }}>{title}</h2>{meta && <span style={{ color: color.tertiary, fontSize: 11 }}>{meta}</span>}</div> }
 function MiniStat({ value, label }: { value: number; label: string }) { return <div style={{ textAlign: 'left' }}><strong style={{ display: 'block', fontSize: 16 }}>{value}</strong><span style={{ color: color.tertiary, fontSize: 10 }}>{label}</span></div> }
 function Field({ label, children }: { label: string; children: ReactNode }) { return <label style={{ display: 'grid', gap: 6, color: color.secondary, fontSize: 11 }}>{label}{children}</label> }
@@ -1770,19 +1849,17 @@ const textareaStyle: CSSProperties = { boxSizing: 'border-box', width: '100%', r
 const editorStyle: CSSProperties = { boxSizing: 'border-box', width: '100%', height: '100%', resize: 'none', border: 0, padding: 'clamp(34px,7vh,74px) clamp(24px,9vw,110px)', background: color.layer, color: color.text, fontFamily: 'Iowan Old Style, Songti SC, STSong, serif', fontSize: 17, lineHeight: 1.9 }
 const plainNavButton: CSSProperties = { minHeight: 36, border: 0, borderRadius: 6, background: 'transparent', color: 'var(--dsw-alias-label-primary, #24262b)', display: 'flex', alignItems: 'center', gap: 10, cursor: 'pointer', fontSize: 13 }
 
-const STUDIO_SCOPED_CSS = `
+const STUDIO_SCOPED_CSS = `${clientMotionStyles}
+[data-novel-studio] .novel-save-conflict { flex: 0 1 auto; overflow: auto; padding: 9px 18px; border-left: 2px solid ${color.warning}; background: ${color.module}; font-size: 12px; }
+[data-novel-studio] .novel-save-conflict :is(summary,span) { display: block; margin-top: 6px; }
+[data-novel-studio] .novel-save-conflict summary { display: list-item; cursor: pointer; }
+[data-novel-studio] .novel-save-conflict pre { max-height: 18dvh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
 [data-novel-studio] :is(button,input,select,textarea,[tabindex]):focus-visible {
   outline: 2px solid var(--dsw-alias-state-business-primary, #4176e6) !important;
   outline-offset: 2px;
 }
-[data-novel-studio] :is(.novel-tree-nav,.novel-version-row,.novel-inspector-tab) {
-  transition: background-color 160ms ease, color 160ms ease;
-}
 [data-novel-studio] :is(.novel-tree-nav,.novel-version-row,.novel-inspector-tab):hover:not(:disabled) {
   background: var(--dsw-specific-sidebar-nav-item-hover, #f1f3f5) !important;
-}
-@media (prefers-reduced-motion: reduce) {
-  [data-novel-studio] :is(.novel-tree-nav,.novel-version-row,.novel-inspector-tab) { transition: none; }
 }`
 
 export const inject = ['slots', 'workspaces']

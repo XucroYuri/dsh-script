@@ -53,8 +53,14 @@ async function mcpSmoke(serverPath) {
     const listed = await request('list', 'tools/list')
     const names = listed.result?.tools?.map(tool => tool.name)
     if (JSON.stringify(names) !== JSON.stringify(['script_studio_capabilities', 'script_studio_get_project_hierarchy', 'script_studio_create_season'])) throw new Error(`Unexpected MCP tools: ${JSON.stringify(names)}`)
-    const hierarchy = await request('read', 'tools/call', { name: 'script_studio_get_project_hierarchy', arguments: { projectId: 'project-1' } })
-    if (!hierarchy.result?.content?.[0]?.text) throw new Error(`MCP hierarchy smoke failed: ${JSON.stringify(hierarchy)}`)
+    const hierarchy = await request('read', 'tools/call', { name: 'script_studio_get_project_hierarchy' })
+    const project = JSON.parse(hierarchy.result?.content?.[0]?.text ?? '{}').hierarchy?.project
+    if (hierarchy.result?.isError || project?.revision !== 1) throw new Error(`MCP hierarchy smoke failed: ${JSON.stringify(hierarchy)}`)
+    const added = await request('create', 'tools/call', { name: 'script_studio_create_season', arguments: { title: '回潮' } })
+    const created = JSON.parse(added.result?.content?.[0]?.text ?? '{}')
+    if (added.result?.isError || created.season?.title !== '回潮' || created.episode?.position !== 1 || created.projectRevision !== 2) {
+      throw new Error(`MCP create-season smoke failed: ${JSON.stringify(added)}`)
+    }
   } finally {
     child.kill()
   }
@@ -75,7 +81,8 @@ try {
   await run(['remove', 'script-studio-codex', '--marketplace', 'script-studio', '--json'])
   const removed = await run(['list', '--json'])
   if (removed.installed.length !== 0) throw new Error(`Codex plugin removal left installed plugins: ${JSON.stringify(removed)}`)
-  console.log(JSON.stringify({ ok: true, codex: '0.150.1', marketplaceReady: true, pluginInstalled: true, mcpReady: true, pluginRemoved: true }, null, 2))
+  const version = execFileSync(codexBin, ['--version'], { encoding: 'utf8', env }).trim().replace(/^codex-cli\s+/, '')
+  console.log(JSON.stringify({ ok: true, codex: version, marketplaceReady: true, pluginInstalled: true, mcpReady: true, pluginRemoved: true }, null, 2))
 } finally {
   await rm(isolatedHome, { recursive: true, force: true })
 }

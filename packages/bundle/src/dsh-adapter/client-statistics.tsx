@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useRef, useState } from 'react'
 import type { ChapterGenerationStatistics, GenerationPurposeStatistics, GenerationStatisticsTotals, ProjectGenerationStatistics } from '../domain/model.js'
 import type { NovelClientRequest } from './client-memory.js'
 
@@ -20,16 +20,21 @@ export function ProjectStatisticsPanel({ projectId, projectTitle, narrow = false
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const requestIdRef = useRef(0)
+  const readingProject = useRef<string | null>(null)
   const load = useCallback(async () => {
+    if (readingProject.current === projectId) return
+    readingProject.current = projectId
     const requestId = ++requestIdRef.current
-    setLoading(true)
+    setLoading(true); setError(null)
     setStatistics(current => current?.project.id === projectId ? current : null)
     try {
       const next = await request<ProjectGenerationStatistics>(`/projects/${encodeURIComponent(projectId)}/statistics`)
       if (requestId === requestIdRef.current) { setStatistics(next); setError(null) }
     } catch (cause) {
       if (requestId === requestIdRef.current) setError(cause instanceof Error ? cause.message : String(cause))
-    } finally { if (requestId === requestIdRef.current) setLoading(false) }
+    } finally {
+      if (requestId === requestIdRef.current) { readingProject.current = null; setLoading(false) }
+    }
   }, [projectId, request])
   useEffect(() => { void load() }, [load])
 
@@ -39,18 +44,18 @@ export function ProjectStatisticsPanel({ projectId, projectTitle, narrow = false
       ? <StatisticsSkeleton />
       : <section className="ns-statistics__error" role="alert"><strong>创作统计读取失败</strong><span>{error ?? '暂时无法读取运行记录。'}</span><button type="button" onClick={() => { void load() }}>重试读取</button></section>
 
-  return <div className={`ns-statistics${narrow ? ' ns-statistics--narrow' : ''}`}>
+  return <div className={`ns-statistics${narrow ? ' ns-statistics--narrow' : ''}`} aria-busy={loading}>
     <style>{statisticsStyles}</style>
     <header className="ns-statistics__header">
       <div><span className="ns-statistics__eyebrow">{statistics?.project.title ?? projectTitle}</span><h1>创作统计</h1><p>按真实章节运行记录汇总调用、Token 与 AI 正文产出。</p></div>
-      <button className="ns-statistics__refresh" type="button" disabled={loading} onClick={() => { void load() }}>{loading ? '读取中…' : '刷新'}</button>
+      <button className="ns-statistics__refresh" type="button" data-novel-feedback disabled={loading} onClick={() => { void load() }}>{loading ? '读取中…' : '刷新'}</button>
     </header>
     {error && statistics && <div className="ns-statistics__inline-error" role="alert"><span>{error}</span><button type="button" onClick={() => { void load() }}>重试</button></div>}
     {content}
   </div>
 }
 
-function StatisticsContent({ statistics, narrow, onOpenChapter }: { statistics: ProjectGenerationStatistics; narrow: boolean; onOpenChapter?: (chapterId: string) => void | Promise<void> }) {
+const StatisticsContent = memo(function StatisticsContent({ statistics, narrow, onOpenChapter }: { statistics: ProjectGenerationStatistics; narrow: boolean; onOpenChapter?: (chapterId: string) => void | Promise<void> }) {
   const totals = statistics.totals
   const terminalRuns = totals.succeededRuns + totals.failedRuns
   const successRate = terminalRuns ? totals.succeededRuns / terminalRuns : null
@@ -59,7 +64,7 @@ function StatisticsContent({ statistics, narrow, onOpenChapter }: { statistics: 
   const planRuns = statistics.purposes.find(item => item.purpose === 'scene-plan')?.runs ?? 0
   const tokenCoverage = totals.runs ? totals.usageReportedRuns / totals.runs : null
 
-  return <main className="ns-statistics__body">
+  return <main className="ns-statistics__body" data-novel-appear>
     <section className="ns-statistics__summary" aria-label="项目生成汇总">
       <div className="ns-statistics__primary-metric"><span>章节 AI 调用</span><strong>{formatNumber(totals.runs)}</strong><small>正文 {formatNumber(draftRuns)} · 规划 {formatNumber(planRuns)}</small></div>
       <dl>
@@ -89,7 +94,7 @@ function StatisticsContent({ statistics, narrow, onOpenChapter }: { statistics: 
 
     <p className="ns-statistics__scope">统计范围为场景规划与正文生成；人工稿、自动保存、失败残片和未上报 Token 不会混入产出数字。</p>
   </main>
-}
+})
 
 function Metric({ label, value, detail }: { label: string; value: string; detail: string }) {
   return <div><dt>{label}</dt><dd>{value}</dd><small>{detail}</small></div>
@@ -131,10 +136,12 @@ function StatisticsSkeleton() {
 
 function chapterStatusLabel(status: ChapterGenerationStatistics['status']): string { return status === 'approved' ? '已批准' : status === 'draft' ? '有草稿' : '空白' }
 function reportedTokens(value: Pick<GenerationStatisticsTotals, 'inputTokens' | 'outputTokens' | 'cacheReadTokens' | 'cacheWriteTokens'>): number { return value.inputTokens + value.outputTokens + value.cacheReadTokens + value.cacheWriteTokens }
-function formatNumber(value: number): string { return new Intl.NumberFormat('zh-CN').format(value) }
-function formatPercent(value: number): string { return new Intl.NumberFormat('zh-CN', { style: 'percent', maximumFractionDigits: 1 }).format(value) }
-function formatDate(value: string): string { return new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric' }).format(new Date(value)) }
-function formatTime(value: string): string { return new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date(value)) }
+const formatNumber = new Intl.NumberFormat('zh-CN').format
+const formatPercent = new Intl.NumberFormat('zh-CN', { style: 'percent', maximumFractionDigits: 1 }).format
+const dateFormatter = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric' })
+const timeFormatter = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
+function formatDate(value: string): string { return dateFormatter.format(new Date(value)) }
+function formatTime(value: string): string { return timeFormatter.format(new Date(value)) }
 
 const statisticsStyles = `
 .ns-statistics{--s-bg:var(--dsw-alias-bg-module-platform,#f5f6f7);--s-layer:var(--dsw-alias-bg-layer-1,#fff);--s-hover:var(--dsw-specific-sidebar-nav-item-hover,#f1f3f5);--s-text:var(--dsw-alias-label-primary,#202124);--s-muted:var(--dsw-alias-label-secondary,#666b73);--s-faint:var(--dsw-alias-label-tertiary,#8a9099);--s-border:var(--dsw-alias-border-l2,rgba(0,0,0,.1));--s-border-soft:var(--dsw-alias-border-l1,rgba(0,0,0,.05));--s-brand:var(--dsw-alias-state-business-primary,#4176e6);--s-warning:#b66a00;height:100%;min-width:0;overflow:auto;color:var(--s-text);background:var(--s-bg);font-family:var(--dsw-font-family,"PingFang SC","Microsoft YaHei",sans-serif)}
@@ -146,5 +153,8 @@ const statisticsStyles = `
 .ns-statistics--narrow .ns-statistics__header{align-items:flex-start;padding:70px 14px 14px}.ns-statistics--narrow .ns-statistics__header p{font-size:10px}.ns-statistics--narrow .ns-statistics__body{padding:0 12px 38px}.ns-statistics--narrow .ns-statistics__summary{grid-template-columns:1fr}.ns-statistics--narrow .ns-statistics__primary-metric{min-height:124px;border-right:0;border-bottom:1px solid var(--s-border-soft)}.ns-statistics--narrow .ns-statistics__summary dl{grid-template-columns:1fr 1fr}.ns-statistics--narrow .ns-statistics__summary dl>div{min-height:98px;padding:15px}.ns-statistics--narrow .ns-statistics__summary dl>div:nth-child(2){border-right:0}.ns-statistics--narrow .ns-statistics__summary dl>div:last-child{grid-column:1/-1;border-top:1px solid var(--s-border-soft)}.ns-statistics--narrow .ns-statistics__summary dd{font-size:18px}.ns-statistics--narrow .ns-statistics__coverage{align-items:flex-start;flex-direction:column;gap:3px}.ns-statistics--narrow .ns-statistics__section>header{align-items:flex-start}.ns-statistics--narrow .ns-statistics__purpose{grid-template-columns:1fr auto;gap:8px 14px;padding:13px}.ns-statistics--narrow .ns-statistics__purpose-copy{grid-column:1}.ns-statistics--narrow .ns-statistics__purpose-numbers{grid-column:1}.ns-statistics--narrow .ns-statistics__purpose-output{grid-column:2;grid-row:1/3;align-self:center}.ns-statistics--narrow .ns-statistics__purpose-bar{grid-column:1/-1}.ns-statistics--narrow .ns-statistics__chapter-row{grid-template-columns:1fr 1fr;gap:12px 16px;min-height:0;padding:15px 13px}.ns-statistics--narrow .ns-statistics__chapter-name{grid-column:1/-1;padding-bottom:2px}.ns-statistics--narrow .ns-statistics__chapter-cell em{display:block;color:var(--s-faint);font-size:8px;font-style:normal}.ns-statistics--narrow .ns-statistics__chapter-cell strong{font-size:11px}.ns-statistics--narrow .ns-statistics__inline-error{margin-inline:12px}
 @media(max-width:1100px){.ns-statistics:not(.ns-statistics--narrow) .ns-statistics__body{padding-inline:20px}.ns-statistics:not(.ns-statistics--narrow) .ns-statistics__purpose{grid-template-columns:1fr auto;gap:8px 14px;padding:13px}.ns-statistics:not(.ns-statistics--narrow) .ns-statistics__purpose-copy,.ns-statistics:not(.ns-statistics--narrow) .ns-statistics__purpose-numbers{grid-column:1}.ns-statistics:not(.ns-statistics--narrow) .ns-statistics__purpose-output{grid-column:2;grid-row:1/3;align-self:center}.ns-statistics:not(.ns-statistics--narrow) .ns-statistics__purpose-bar{grid-column:1/-1}.ns-statistics:not(.ns-statistics--narrow) .ns-statistics__chapter-head{display:none}.ns-statistics:not(.ns-statistics--narrow) .ns-statistics__chapter-row{grid-template-columns:1fr 1fr;gap:12px 16px;min-height:0;padding:15px 13px}.ns-statistics:not(.ns-statistics--narrow) .ns-statistics__chapter-name{grid-column:1/-1;padding-bottom:2px}.ns-statistics:not(.ns-statistics--narrow) .ns-statistics__chapter-cell em{display:block;color:var(--s-faint);font-size:8px;font-style:normal}.ns-statistics:not(.ns-statistics--narrow) .ns-statistics__chapter-cell strong{font-size:11px}}
 @media(max-width:760px){.ns-statistics:not(.ns-statistics--narrow) .ns-statistics__header{padding:70px 14px 14px}.ns-statistics__refresh{min-width:54px}.ns-statistics__body{padding-inline:12px}.ns-statistics__header{padding-inline:14px}.ns-statistics__inline-error{margin-inline:12px}}
+.ns-statistics__chapter-row{content-visibility:auto;contain-intrinsic-block-size:auto 66px}
+.ns-statistics--narrow .ns-statistics__chapter-row{contain-intrinsic-block-size:auto 220px}
+@media(max-width:1100px){.ns-statistics__chapter-row{contain-intrinsic-block-size:auto 220px}}
 @media(prefers-reduced-motion:reduce){.ns-statistics__skeleton{animation:none}}
 `
